@@ -215,13 +215,6 @@ class PgJobRepository(JobRepository):
                         retry_after=60,
                     )
 
-            if not replace:
-                grant = await self._user_repo.try_reserve_file_slot(
-                    job.user_id, job.id, default_quota=default_quota, _connection=conn
-                )
-                if grant is FileSlotGrant.DENIED:
-                    raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
-
             fence = await self._file_fence_repo.acquire(
                 partition=job.partition,
                 file_id=job.file_id,
@@ -237,6 +230,13 @@ class PgJobRepository(JobRepository):
                     FileFenceKind.METADATA: "DOCUMENT_METADATA_UPDATE_IN_PROGRESS",
                 }
                 raise ConflictError("Another operation holds the file fence.", code=codes[fence.kind])
+
+            if not replace:
+                grant = await self._user_repo.try_reserve_file_slot(
+                    job.user_id, job.id, default_quota=default_quota, _connection=conn
+                )
+                if grant is FileSlotGrant.DENIED:
+                    raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
 
             if cipher is not None and callback_token is not None:
                 payload["callback_token_encrypted"] = cipher.encrypt(callback_token.encode()).decode()
@@ -258,6 +258,38 @@ class PgJobRepository(JobRepository):
                 job.max_attempts,
                 job.priority,
             )
+            if replace:
+                superseded = await conn.fetch(
+                    """
+                    UPDATE jobs
+                       SET status = 'CANCELLED', error_reason = 'superseded', superseded_by = $3,
+                           completed_at = clock_timestamp(), updated_at = clock_timestamp()
+                     WHERE partition = $1 AND file_id = $2 AND lane IS NOT NULL
+                       AND status = 'QUEUED' AND id <> $3
+                    RETURNING id
+                    """,
+                    job.partition,
+                    job.file_id,
+                    job.id,
+                )
+                superseded_ids = [old_job["id"] for old_job in superseded]
+                if superseded_ids:
+                    await conn.execute(
+                        """
+                        UPDATE file_fences SET holder_id = $3
+                         WHERE partition_name = $1 AND file_id = $2
+                           AND holder_kind = 'index' AND holder_id = ANY($4::text[])
+                        """,
+                        job.partition,
+                        job.file_id,
+                        job.id,
+                        superseded_ids,
+                    )
+                    grant = await self._user_repo.transfer_replacement_file_slot(
+                        conn, superseded_ids, job.id, job.user_id, default_quota
+                    )
+                    if grant is FileSlotGrant.DENIED:
+                        raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
             return self._row_to_job(row)
 
     async def claim_jobs(
@@ -305,7 +337,9 @@ class PgJobRepository(JobRepository):
                     )
                     SELECT id, partition, file_id, user_id, priority, created_at, running
                       FROM eligible
-                     ORDER BY priority DESC, running, created_at, id
+                     ORDER BY priority DESC,
+                              running + row_number() OVER (PARTITION BY priority, user_id ORDER BY created_at, id),
+                              created_at, id
                      LIMIT $2
                     """,
                     list(lanes),
@@ -340,26 +374,29 @@ class PgJobRepository(JobRepository):
                         candidate["partition"],
                         candidate["file_id"],
                     )
-                    if fence is None:
-                        await connection.execute(
-                            """
-                            INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
-                            VALUES ($1, $2, 'index', $3, now() + make_interval(secs => $4))
-                            ON CONFLICT (partition_name, file_id) DO NOTHING
-                            """,
-                            candidate["partition"],
-                            candidate["file_id"],
-                            candidate["id"],
-                            lease_seconds,
-                        )
+                    inserted_fence = fence is None
+                    if inserted_fence:
+                        partition, file_id = candidate["partition"], candidate["file_id"]
+                        if not await self._file_fence_repo.try_lock_creation(connection, partition, file_id):
+                            continue
+                        # A visible row skipped by FOR UPDATE may still be locked.
+                        if await connection.fetchval(
+                            "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)",
+                            partition,
+                            file_id,
+                        ):
+                            continue
                         fence = await connection.fetchrow(
                             """
-                            SELECT holder_id, holder_kind, expires_at <= clock_timestamp() AS expired FROM file_fences
-                             WHERE partition_name = $1 AND file_id = $2
-                             FOR UPDATE SKIP LOCKED
+                            INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
+                            VALUES ($1, $2, 'index', $3, clock_timestamp() + make_interval(secs => $4))
+                            ON CONFLICT (partition_name, file_id) DO NOTHING
+                            RETURNING holder_id, holder_kind, false AS expired
                             """,
-                            candidate["partition"],
-                            candidate["file_id"],
+                            partition,
+                            file_id,
+                            candidate["id"],
+                            lease_seconds,
                         )
                         if fence is None:
                             continue
@@ -369,6 +406,12 @@ class PgJobRepository(JobRepository):
                         list(lanes),
                     )
                     if row is None:
+                        if inserted_fence:
+                            await connection.execute(
+                                "DELETE FROM file_fences WHERE partition_name = $1 AND file_id = $2",
+                                candidate["partition"],
+                                candidate["file_id"],
+                            )
                         continue
                     if fence["holder_id"] != row["id"]:
                         holder = await connection.fetchrow(
@@ -386,23 +429,14 @@ class PgJobRepository(JobRepository):
                         )
                         if not terminal_index_holder and (not fence["expired"] or live_queue_holder):
                             continue
-                        await connection.execute(
-                            """
-                            UPDATE file_fences SET holder_kind = 'index', holder_id = $3,
-                                   acquired_at = now(), expires_at = now() + make_interval(secs => $4)
-                             WHERE partition_name = $1 AND file_id = $2
-                            """,
-                            row["partition"],
-                            row["file_id"],
-                            row["id"],
-                            lease_seconds,
-                        )
                     claimed_row = await connection.fetchrow(
                         f"""
+                        WITH grant_time AS MATERIALIZED (SELECT clock_timestamp() AS granted_at)
                         UPDATE jobs SET attempt = attempt + 1, status = 'SERIALIZING', lease_owner = $2,
-                               lease_expires_at = clock_timestamp() + make_interval(secs => $3),
-                               heartbeat_at = clock_timestamp(),
-                               started_at = COALESCE(started_at, clock_timestamp()), updated_at = clock_timestamp()
+                               lease_expires_at = granted_at + make_interval(secs => $3),
+                               heartbeat_at = granted_at,
+                               started_at = COALESCE(started_at, granted_at), updated_at = granted_at
+                          FROM grant_time
                          WHERE id = $1 AND status = 'QUEUED'
                         RETURNING {_COLUMNS}
                         """,
@@ -411,6 +445,18 @@ class PgJobRepository(JobRepository):
                         lease_seconds,
                     )
                     if claimed_row is not None:
+                        await connection.execute(
+                            """
+                            UPDATE file_fences
+                               SET holder_kind = 'index', holder_id = $3, acquired_at = $4, expires_at = $5
+                             WHERE partition_name = $1 AND file_id = $2
+                            """,
+                            claimed_row["partition"],
+                            claimed_row["file_id"],
+                            claimed_row["id"],
+                            claimed_row["heartbeat_at"],
+                            claimed_row["lease_expires_at"],
+                        )
                         claimed.append(self._row_to_job(claimed_row))
                         user_id = claimed_row["user_id"]
                         selected_counts[user_id] = selected_counts.get(user_id, 0) + 1
@@ -433,15 +479,17 @@ class PgJobRepository(JobRepository):
                   FROM jobs j
                   JOIN requested r ON r.id = j.id AND r.attempt = j.attempt
                  WHERE j.lease_owner = $3 AND j.lane IS NOT NULL AND j.status = 'SERIALIZING'
+                 ORDER BY j.id
                  FOR UPDATE OF j
             ),
+            grant_time AS MATERIALIZED (
+                -- Consume every locked row before reading the wall clock.
+                SELECT CASE WHEN count(*) > 0 THEN clock_timestamp() END AS checked_at FROM locked
+            ),
             live AS MATERIALIZED (
-                SELECT id, checked_at
-                  FROM (
-                      SELECT id, lease_expires_at, clock_timestamp() AS checked_at
-                        FROM locked
-                  ) checks
-                 WHERE lease_expires_at > checked_at
+                SELECT locked.id, grant_time.checked_at
+                  FROM locked CROSS JOIN grant_time
+                 WHERE locked.lease_expires_at > grant_time.checked_at
             ),
             renewed AS (
                 UPDATE jobs j
