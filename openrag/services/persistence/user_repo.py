@@ -41,12 +41,14 @@ from typing import Any
 import asyncpg
 from core.config.auth import ADMIN_TOKEN_ENV_VAR, SeedUserConfig
 from core.config.secrets_guard import ALLOW_INSECURE_SECRETS_ENV_VAR, MIN_SECRET_LENGTH, is_known_default
+from core.models.catalog import TERMINAL_TASK_STATES
 from core.models.user import ApiKey, FileSlotGrant, PartitionRole, User, UserPartition
 from core.ports.user_repo import UserRepository
 from core.utils.exceptions import ConflictError
 from core.utils.logging import get_logger
 
 logger = get_logger()
+_TERMINAL_JOB_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 
 
 def _hash_token(token: str) -> str:
@@ -385,8 +387,17 @@ class PgUserRepository(UserRepository):
         created_before: datetime | None,
     ) -> int:
         # A NULL cutoff matches no ``created_at``: only settled ids go.
-        eligible = "id <> ALL($1::text[]) AND (id = ANY($2::text[]) OR created_at < $3::timestamptz)"
-        args = (list(live_ids), list(settled_ids), created_before)
+        eligible = """
+            id <> ALL($1::text[])
+            AND (id = ANY($2::text[]) OR created_at < $3::timestamptz)
+            AND NOT EXISTS (
+                SELECT 1 FROM jobs queue_job
+                 WHERE queue_job.id = file_quota_reservations.id
+                   AND queue_job.lane IS NOT NULL
+                   AND queue_job.status <> ALL($4::text[])
+            )
+        """
+        args = (list(live_ids), list(settled_ids), created_before, _TERMINAL_JOB_STATUSES)
         async with self.pool.acquire() as conn, conn.transaction():
             rows = await conn.fetch(f"SELECT DISTINCT user_id FROM file_quota_reservations WHERE {eligible}", *args)
             return await self._release_locked(conn, [row["user_id"] for row in rows], eligible, *args)
