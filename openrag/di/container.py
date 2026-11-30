@@ -78,6 +78,7 @@ if TYPE_CHECKING:
     from services.orchestrators.retrieval_snapshot_service import RetrievalSnapshotService
     from services.orchestrators.user_service import UserService
     from services.orchestrators.workspace_service import WorkspaceService
+    from services.workers.queue_sweeper import QueueSweeper
 
 
 logger = get_logger()
@@ -96,6 +97,11 @@ class ServiceContainer:
         from di.readiness import create_readiness_service
 
         return create_readiness_service(self)
+
+    def create_queue_sweeper(self) -> QueueSweeper:
+        from services.workers.queue_sweeper import QueueSweeper
+
+        return QueueSweeper(self.job_repo)
 
     def __init__(self, settings: Settings | None = None) -> None:
         register_embedders()
