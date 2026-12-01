@@ -764,7 +764,20 @@ class PgJobRepository(JobRepository):
             # Reconcile terminal rows before retention can erase their resource
             # ownership. Lock each fence before its job, matching claim/settle.
             terminal_rows = await connection.fetch(
-                "SELECT id, partition, file_id FROM jobs WHERE lane IS NOT NULL AND status = ANY($1::text[]) ORDER BY COALESCE(completed_at, created_at), id LIMIT $2",
+                """
+                SELECT j.id, j.partition, j.file_id FROM jobs j
+                 WHERE j.lane IS NOT NULL AND j.status = ANY($1::text[])
+                   AND (
+                       EXISTS (SELECT 1 FROM file_quota_reservations r WHERE r.id = j.id)
+                       OR EXISTS (
+                           SELECT 1 FROM file_fences f
+                            WHERE f.partition_name = j.partition AND f.file_id = j.file_id AND f.holder_id = j.id
+                       )
+                       OR EXISTS (SELECT 1 FROM file_content_claims c WHERE c.claim_token = 'task:' || j.id)
+                   )
+                 ORDER BY COALESCE(j.completed_at, j.created_at), j.id
+                 LIMIT $2
+                """,
                 _TERMINAL_STATUSES,
                 batch_size,
             )

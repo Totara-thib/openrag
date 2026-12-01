@@ -231,6 +231,24 @@ async def test_sweeper_reconciles_terminal_reservation_before_retention(postgres
     assert await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id) is None
 
 
+async def test_sweeper_terminal_batch_skips_jobs_without_resources(postgres_store, submission):
+    repo = postgres_store.job_repo
+    await repo.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'FAILED' WHERE id = $1", submission.id)
+    await postgres_store.pool.execute(
+        """
+        INSERT INTO jobs (id, partition, status, lane, completed_at)
+        VALUES ('already-clean', $1, 'FAILED', 'cpu', clock_timestamp() - interval '1 day')
+        """,
+        submission.partition,
+    )
+
+    result = await repo.sweep_queue_jobs(batch_size=1)
+
+    assert result.released_slots == 1
+    assert await _reservations(postgres_store, submission.user_id) == 0
+
+
 async def test_sweeper_skips_when_another_process_holds_the_advisory_lock(postgres_store, submission):
     await postgres_store.job_repo.enqueue(submission, default_quota=-1)
     async with postgres_store.pool.acquire() as connection, connection.transaction():
