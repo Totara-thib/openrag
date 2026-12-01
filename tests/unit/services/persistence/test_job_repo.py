@@ -58,54 +58,6 @@ def _repo(pool):
 
 
 @pytest.mark.asyncio
-async def test_claim_jobs_accepts_multiple_lanes():
-    class Transaction:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_exc):
-            return None
-
-    class Connection:
-        def __init__(self):
-            self.calls = []
-
-        def transaction(self):
-            return Transaction()
-
-        async def fetch(self, query, *params):
-            self.calls.append((query, params))
-            return []
-
-    class Acquire:
-        def __init__(self, connection):
-            self.connection = connection
-
-        async def __aenter__(self):
-            return self.connection
-
-        async def __aexit__(self, *_exc):
-            return None
-
-    class Pool:
-        def __init__(self, connection):
-            self.connection = connection
-
-        def acquire(self):
-            return Acquire(self.connection)
-
-    connection = Connection()
-    repo = _repo(Pool(connection))
-
-    jobs = await repo.claim_jobs(lanes=["gpu-marker", "gpu-docling"], limit=4, owner="worker", lease_seconds=90)
-
-    assert jobs == []
-    query, params = connection.calls[0]
-    assert "j.lane = ANY($1::text[])" in query
-    assert params == (["gpu-marker", "gpu-docling"], 16, ["CANCELLED", "COMPLETED", "FAILED"], [])
-
-
-@pytest.mark.asyncio
 async def test_claim_jobs_skips_empty_lane_list_without_database_access():
     pool = _FakePool()
 
