@@ -13,11 +13,8 @@ returned via ``HTTPException``.
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.config.model_endpoints import embedder_fingerprint
@@ -79,14 +76,6 @@ def _refuse_reserved_partition(partition: str) -> None:
         )
 
 
-def _sha256_file(path: str) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 class IndexingService:
     """File upload/delete/copy/metadata orchestration over the worker layer."""
 
@@ -139,13 +128,13 @@ class IndexingService:
         sanitized_filename: str,
         original_filename: str | None,
         content_sha256: str | None,
-        file_size: int | None = None,
+        file_size: int,
     ) -> dict:
         """Assemble the indexing metadata exactly as the legacy router did.
 
         The keys added below must match ``UPLOAD_METADATA_SERVER_KEYS`` exactly.
-        *file_size* is the size the store measured while writing the upload;
-        without it, the file at *file_path* is read for it.
+        *file_size* is the size the store measured while writing the upload:
+        nothing here reads the file.
         """
         metadata, dropped = strip_protected_metadata(metadata)
         if dropped:
@@ -157,8 +146,6 @@ class IndexingService:
                 "original_filename": original_filename,
             }
         )
-        if file_size is None:
-            file_size = Path(file_path).stat().st_size
         metadata["file_size"] = _human_readable_size(file_size)
         metadata["file_id"] = file_id
         metadata["content_sha256"] = content_sha256
@@ -313,7 +300,7 @@ class IndexingService:
         sanitized_filename: str,
         original_filename: str | None,
         user: dict | None,
-        file_size: int | None = None,
+        file_size: int,
         workspace_ids: list[str] | None = None,
         replace: bool = False,
         content_sha256: str | None = None,
@@ -324,8 +311,8 @@ class IndexingService:
         """Assemble metadata and queue an (re)indexing job; return its task id.
 
         *file_path* is the upload's ``source``; *file_size* and
-        *content_sha256* are what the store measured while writing it, and are
-        read from *file_path* only when not given.
+        *content_sha256* are what the store measured while writing it. The
+        file itself is never read here: it may not be a local path.
 
         Workspace association happens inside the worker's ``add_file``
         after a successful index — the router only pre-validates the ids.
@@ -335,8 +322,6 @@ class IndexingService:
         admission, when it took one (#664); the task runs under it so the
         worker consumes that slot. Otherwise the dispatcher picks an id.
         """
-        if self._deduplication_enabled() and content_sha256 is None:
-            content_sha256 = await asyncio.to_thread(_sha256_file, file_path)
         if not self._deduplication_enabled():
             content_sha256 = None
 
