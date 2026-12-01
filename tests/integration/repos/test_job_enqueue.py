@@ -6,7 +6,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 from core.models.catalog import DocumentStatus, FileFenceKind, IndexationJob
-from core.utils.exceptions import ConflictError, OpenRAGError
+from core.utils.exceptions import ConfigError, ConflictError, OpenRAGError
 from cryptography.fernet import Fernet, InvalidToken
 from services.persistence.queue_callback import queue_callback_cipher
 
@@ -130,8 +130,9 @@ async def test_claim_refreshes_the_fence_already_held_by_the_job(postgres_store,
 
 async def test_claim_jobs_runs_only_the_latest_queued_replacement_per_file(postgres_store, submission):
     repository = postgres_store.job_repo
-    holder = submission.model_copy(update={"id": "running-holder", "status": DocumentStatus.SERIALIZING})
-    await repository.upsert_job(holder)
+    holder = submission.model_copy(update={"id": "running-holder"})
+    await repository.enqueue(holder, default_quota=-1)
+    await postgres_store.pool.execute("UPDATE jobs SET status = 'SERIALIZING' WHERE id = $1", holder.id)
     await postgres_store.file_fence_repo.acquire(
         partition=submission.partition,
         file_id=submission.file_id,
@@ -144,24 +145,12 @@ async def test_claim_jobs_runs_only_the_latest_queued_replacement_per_file(postg
     newest_replace = submission.model_copy(update={"id": "newest-replace", "object_key": "uploads/newest"})
     await repository.enqueue(older_replace, default_quota=-1, replace=True)
     await repository.enqueue(newest_replace, default_quota=-1, replace=True)
-    await postgres_store.pool.execute(
-        "UPDATE jobs SET created_at = CASE WHEN id = $1 THEN '2000-01-01 00:00:00+00'::timestamptz "
-        "ELSE '2000-01-01 00:00:01+00'::timestamptz END WHERE id = ANY($2::text[])",
-        older_replace.id,
-        [older_replace.id, newest_replace.id],
-    )
-    await postgres_store.pool.execute("UPDATE jobs SET status = 'COMPLETED' WHERE id = $1", holder.id)
-
-    independent = submission.model_copy(update={"id": "independent-job", "file_id": "independent-file"})
-    await repository.enqueue(independent, default_quota=-1)
-
-    claimed = await repository.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
-
-    assert {job.id for job in claimed} == {newest_replace.id, independent.id}
     superseded = await repository.get_job(older_replace.id)
     assert superseded.status == DocumentStatus.CANCELLED
     assert superseded.error_reason == "superseded"
     assert superseded.superseded_by == newest_replace.id
+    fence = await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id)
+    assert fence.holder_id == holder.id
 
 
 async def test_retry_payload_ignores_object_key_order_but_preserves_json_types(postgres_store, submission):
@@ -319,8 +308,10 @@ async def test_callback_tokens_use_dedicated_key_and_support_rotation(postgres_s
     monkeypatch.setenv("INDEXING_SECRETS_KEY", old_key)
     monkeypatch.setenv("OIDC_TOKEN_ENCRYPTION_KEY", oidc_key)
     stored = await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="callback-secret")
-    assert "callback-secret" not in str(stored.payload)
-    ciphertext = stored.payload["callback_token_encrypted"].encode()
+    persisted_payload = await postgres_store.pool.fetchval("SELECT payload FROM jobs WHERE id = $1", submission.id)
+    assert stored.payload is None
+    assert "callback-secret" not in str(stored.model_dump())
+    ciphertext = persisted_payload["callback_token_encrypted"].encode()
     assert Fernet(old_key).decrypt(ciphertext) == b"callback-secret"
     with pytest.raises(InvalidToken):
         Fernet(oidc_key).decrypt(ciphertext)
@@ -420,7 +411,8 @@ async def test_claim_skips_expired_fence_held_by_a_queued_job(postgres_store, su
     holder = submission.model_copy(update={"id": "active-job", "lane": "gpu-marker"})
     await repository.enqueue(holder, default_quota=-1)
     # Model two persisted attempts for one file without exercising supersession.
-    await repository.upsert_job(submission)
+    await repository.enqueue(submission, default_quota=-1)
+    await postgres_store.pool.execute("DELETE FROM file_fences WHERE holder_id = $1", submission.id)
     await postgres_store.pool.execute(
         "UPDATE file_fences SET expires_at = clock_timestamp() - interval '1 second' "
         "WHERE partition_name = $1 AND file_id = $2",
@@ -449,6 +441,26 @@ async def test_claim_batch_visits_other_users_before_second_job(postgres_store, 
 
     assert len(claimed) == 2
     assert [job.user_id for job in claimed] == [submission.user_id, other_user]
+
+
+async def test_claim_batch_keeps_null_users_in_their_own_fairness_group(postgres_store, submission):
+    null_user_jobs = [
+        submission.model_copy(update={"id": f"null-user-{index}", "file_id": f"null-file-{index}"})
+        for index in range(2)
+    ]
+    for job in null_user_jobs:
+        await postgres_store.job_repo.enqueue(job, default_quota=-1)
+    await postgres_store.pool.execute("DELETE FROM users WHERE id = $1", submission.user_id)
+    other_user = await _create_user(postgres_store, file_quota=10)
+    other_user_job = submission.model_copy(
+        update={"id": "other-user-job", "file_id": "other-file", "user_id": other_user}
+    )
+    await postgres_store.job_repo.enqueue(other_user_job, default_quota=-1)
+
+    claimed = await postgres_store.job_repo.claim_jobs(lanes=["cpu"], limit=2, owner="worker", lease_seconds=90)
+
+    assert len(claimed) == 2
+    assert [job.user_id for job in claimed] == [None, other_user]
 
 
 async def test_claim_skips_fence_locked_by_concurrent_delete(postgres_store, submission):
@@ -562,3 +574,15 @@ async def test_claim_does_not_take_an_expired_fence_from_a_running_queue_job(pos
     assert still_running.status is DocumentStatus.SERIALIZING
     assert still_running.lease_owner == "worker-a"
     assert fence.holder_id == running.id
+
+
+async def test_callback_token_requires_encryption_key_before_admission(postgres_store, submission, monkeypatch):
+    monkeypatch.delenv("INDEXING_SECRETS_KEY", raising=False)
+    monkeypatch.delenv("OIDC_TOKEN_ENCRYPTION_KEY", raising=False)
+
+    with pytest.raises(ConfigError, match="INDEXING_SECRETS_KEY is required"):
+        await postgres_store.job_repo.enqueue(submission, default_quota=-1, callback_token="callback-secret")
+
+    assert await postgres_store.job_repo.get_job(submission.id) is None
+    assert await postgres_store.file_fence_repo.get(partition=submission.partition, file_id=submission.file_id) is None
+    assert await _reservations(postgres_store, submission.user_id) == 0

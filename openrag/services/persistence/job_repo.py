@@ -46,9 +46,10 @@ from services.persistence.user_repo import PgUserRepository
 
 _COLUMNS = (
     "id, partition, file_id, filename, user_id, status, error, error_reason, degraded_stages, stage_tracking_version, "
-    "created_at, updated_at, started_at, completed_at, lane, payload, object_key, attempt, retries_used, max_attempts, "
+    "created_at, updated_at, started_at, completed_at, lane, object_key, attempt, retries_used, max_attempts, "
     "lease_owner, lease_expires_at, heartbeat_at, cancel_requested, available_at, priority, superseded_by"
 )
+_QUALIFIED_COLUMNS = ", ".join(f"jobs.{column}" for column in _COLUMNS.split(", "))
 _TERMINAL_STATUSES = sorted(state.value for state in TERMINAL_TASK_STATES)
 _MAX_ERROR_CHARS = 8_000
 _MAX_STAGE_BATCH_EVENTS = 32
@@ -166,7 +167,7 @@ class PgJobRepository(JobRepository):
             await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"indexing-enqueue:{job.id}")
             row = await conn.fetchrow(
                 f"""
-                SELECT {_COLUMNS}, payload - 'callback_token_encrypted' = $2::jsonb AS same_payload
+                SELECT {_COLUMNS}, payload, payload - 'callback_token_encrypted' = $2::jsonb AS same_payload
                 FROM jobs WHERE id = $1
                 """,
                 job.id,
@@ -193,7 +194,7 @@ class PgJobRepository(JobRepository):
                     and row["same_payload"]
                     and same_token
                 ):
-                    return existing
+                    return existing.model_copy(update={"payload": None})
                 raise ConflictError("The job ID belongs to a different submission.", code="INDEXING_JOB_ID_CONFLICT")
 
             if max_unfinished_per_user is not None:
@@ -245,7 +246,7 @@ class PgJobRepository(JobRepository):
                 INSERT INTO jobs (id, partition, file_id, filename, user_id, status, lane, payload, object_key,
                                   max_attempts, priority)
                 VALUES ($1, $2, $3, $4, $5, 'QUEUED', $6, $7, $8, $9, $10)
-                RETURNING {_COLUMNS}
+                RETURNING {_COLUMNS}, payload
                 """,
                 job.id,
                 job.partition,
@@ -290,7 +291,7 @@ class PgJobRepository(JobRepository):
                     )
                     if grant is FileSlotGrant.DENIED:
                         raise AuthError("The user has reached their file quota.", code="FILE_QUOTA_EXCEEDED")
-            return self._row_to_job(row)
+            return self._row_to_job(row).model_copy(update={"payload": None})
 
     async def claim_jobs(
         self, *, lanes: Sequence[str], limit: int, owner: str, lease_seconds: int
@@ -298,52 +299,122 @@ class PgJobRepository(JobRepository):
         if limit <= 0 or not lanes:
             return []
         async with self.pool.acquire() as connection, connection.transaction():
+            await connection.execute("SET LOCAL jit = off")
             claimed: list[IndexationJob] = []
             attempted_ids: set[str] = set()
             while len(claimed) < limit:
                 candidates = await connection.fetch(
                     """
-                    WITH running AS (
+                    WITH RECURSIVE requested_lanes AS MATERIALIZED (
+                        SELECT DISTINCT lane FROM unnest($1::text[]) AS requested(lane)
+                    ),
+                    queued_users(lane, user_id) AS (
+                        SELECT requested.lane, first_user.user_id
+                          FROM requested_lanes requested
+                         CROSS JOIN LATERAL (
+                               SELECT j.user_id
+                                 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = requested.lane
+                                  AND j.user_id IS NOT NULL
+                                ORDER BY j.user_id
+                                LIMIT 1
+                           ) first_user
+                        UNION ALL
+                        SELECT queued_users.lane, next_user.user_id
+                          FROM queued_users
+                         CROSS JOIN LATERAL (
+                               SELECT j.user_id
+                                 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = queued_users.lane
+                                  AND j.user_id > queued_users.user_id
+                                ORDER BY j.user_id
+                                LIMIT 1
+                           ) next_user
+                    ),
+                    null_user_lanes AS MATERIALIZED (
+                        SELECT requested.lane
+                          FROM requested_lanes requested
+                         WHERE EXISTS (
+                               SELECT 1 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = requested.lane AND j.user_id IS NULL
+                           )
+                    ),
+                    running AS (
                         SELECT user_id, count(*) AS count
                           FROM jobs
                          WHERE lane IS NOT NULL AND lease_expires_at > clock_timestamp()
                            AND status = 'SERIALIZING'
                          GROUP BY user_id
                     ),
-                    eligible AS (
-                        SELECT j.id, j.partition, j.file_id, j.user_id,
-                               j.priority, j.created_at, COALESCE(r.count, 0) AS running
-                          FROM jobs j
-                          LEFT JOIN running r ON r.user_id IS NOT DISTINCT FROM j.user_id
-                         WHERE j.status = 'QUEUED' AND j.lane = ANY($1::text[]) AND j.available_at <= now()
-                           AND NOT j.cancel_requested
-                           AND NOT (j.id = ANY($4::text[]))
-                           AND NOT EXISTS (
-                               SELECT 1 FROM file_fences f
-                                WHERE f.partition_name = j.partition AND f.file_id = j.file_id
-                                  AND f.holder_id <> j.id
-                                  AND NOT (
-                                      (f.expires_at <= clock_timestamp() AND NOT EXISTS (
-                                          SELECT 1 FROM jobs old
-                                           WHERE old.id = f.holder_id AND old.lane IS NOT NULL
-                                             AND old.status <> ALL($3::text[])
-                                      ))
-                                      OR (f.holder_kind = 'index' AND EXISTS (
-                                          SELECT 1 FROM jobs old
-                                           WHERE old.id = f.holder_id AND old.status = ANY($3::text[])
-                                      ))
+                    user_candidates AS (
+                        SELECT candidate.id, candidate.partition, candidate.file_id,
+                               candidate.user_id, candidate.priority, candidate.created_at,
+                               COALESCE(running.count, 0) AS running
+                          FROM queued_users
+                          LEFT JOIN running ON running.user_id = queued_users.user_id
+                         CROSS JOIN LATERAL (
+                               SELECT j.id, j.partition, j.file_id, j.user_id, j.priority, j.created_at
+                                 FROM jobs j
+                                WHERE queued_users.user_id IS NOT NULL
+                                  AND j.status = 'QUEUED' AND j.lane = queued_users.lane
+                                  AND j.user_id = queued_users.user_id AND j.available_at <= now()
+                                  AND NOT j.cancel_requested AND NOT (j.id = ANY($4::text[]))
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM file_fences f
+                                       WHERE f.partition_name = j.partition AND f.file_id = j.file_id
+                                         AND f.holder_id <> j.id
+                                         AND NOT (
+                                             (f.expires_at <= clock_timestamp() AND NOT EXISTS (
+                                                 SELECT 1 FROM jobs old
+                                                  WHERE old.id = f.holder_id AND old.lane IS NOT NULL
+                                                    AND old.status <> ALL($3::text[])
+                                             ))
+                                             OR (f.holder_kind = 'index' AND EXISTS (
+                                                 SELECT 1 FROM jobs old
+                                                  WHERE old.id = f.holder_id AND old.status = ANY($3::text[])
+                                             ))
+                                         )
                                   )
-                           )
+                                ORDER BY j.priority DESC, j.created_at, j.id
+                                LIMIT $2
+                           ) candidate
+                        UNION ALL
+                        SELECT candidate.id, candidate.partition, candidate.file_id,
+                               candidate.user_id, candidate.priority, candidate.created_at,
+                               COALESCE(running.count, 0) AS running
+                          FROM null_user_lanes
+                          LEFT JOIN running ON running.user_id IS NULL
+                         CROSS JOIN LATERAL (
+                               SELECT j.id, j.partition, j.file_id, j.user_id, j.priority, j.created_at
+                                 FROM jobs j
+                                WHERE j.status = 'QUEUED' AND j.lane = null_user_lanes.lane
+                                  AND j.user_id IS NULL AND j.available_at <= now()
+                                  AND NOT j.cancel_requested AND NOT (j.id = ANY($4::text[]))
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM file_fences f
+                                       WHERE f.partition_name = j.partition AND f.file_id = j.file_id
+                                         AND f.holder_id <> j.id
+                                         AND NOT (
+                                             (f.expires_at <= clock_timestamp() AND NOT EXISTS (
+                                                 SELECT 1 FROM jobs old
+                                                  WHERE old.id = f.holder_id AND old.lane IS NOT NULL
+                                                    AND old.status <> ALL($3::text[])
+                                             ))
+                                             OR (f.holder_kind = 'index' AND EXISTS (
+                                                 SELECT 1 FROM jobs old
+                                                  WHERE old.id = f.holder_id AND old.status = ANY($3::text[])
+                                             ))
+                                         )
+                                  )
+                                ORDER BY j.priority DESC, j.created_at, j.id
+                                LIMIT $2
+                           ) candidate
                     )
                     SELECT id, partition, file_id, user_id, priority, created_at, running
-                      FROM eligible
-                     ORDER BY priority DESC,
-                              running + row_number() OVER (PARTITION BY priority, user_id ORDER BY created_at, id),
-                              created_at, id
-                     LIMIT $2
+                      FROM user_candidates
                     """,
                     list(lanes),
-                    max(limit * 4, limit),
+                    limit,
                     _TERMINAL_STATUSES,
                     list(attempted_ids),
                 )
@@ -378,14 +449,14 @@ class PgJobRepository(JobRepository):
                     if inserted_fence:
                         partition, file_id = candidate["partition"], candidate["file_id"]
                         if not await self._file_fence_repo.try_lock_creation(connection, partition, file_id):
-                            continue
+                            break
                         # A visible row skipped by FOR UPDATE may still be locked.
                         if await connection.fetchval(
                             "SELECT EXISTS (SELECT 1 FROM file_fences WHERE partition_name = $1 AND file_id = $2)",
                             partition,
                             file_id,
                         ):
-                            continue
+                            break
                         fence = await connection.fetchrow(
                             """
                             INSERT INTO file_fences (partition_name, file_id, holder_kind, holder_id, expires_at)
@@ -399,11 +470,13 @@ class PgJobRepository(JobRepository):
                             lease_seconds,
                         )
                         if fence is None:
-                            continue
+                            break
                     row = await connection.fetchrow(
-                        f"SELECT {_COLUMNS} FROM jobs WHERE id = $1 AND status = 'QUEUED' AND lane = ANY($2::text[]) AND available_at <= now() AND NOT cancel_requested FOR UPDATE SKIP LOCKED",
+                        f"SELECT {_COLUMNS} FROM jobs WHERE id = $1 AND status = 'QUEUED' AND lane = ANY($2::text[]) AND available_at <= now() AND NOT cancel_requested AND partition = $3 AND file_id = $4 FOR UPDATE SKIP LOCKED",
                         candidate["id"],
                         list(lanes),
+                        candidate["partition"],
+                        candidate["file_id"],
                     )
                     if row is None:
                         if inserted_fence:
@@ -412,7 +485,7 @@ class PgJobRepository(JobRepository):
                                 candidate["partition"],
                                 candidate["file_id"],
                             )
-                        continue
+                        break
                     if fence["holder_id"] != row["id"]:
                         holder = await connection.fetchrow(
                             "SELECT status, lane FROM jobs WHERE id = $1", fence["holder_id"]
@@ -428,7 +501,7 @@ class PgJobRepository(JobRepository):
                             and holder["status"] not in _TERMINAL_STATUSES
                         )
                         if not terminal_index_holder and (not fence["expired"] or live_queue_holder):
-                            continue
+                            break
                     claimed_row = await connection.fetchrow(
                         f"""
                         WITH grant_time AS MATERIALIZED (SELECT clock_timestamp() AS granted_at)
@@ -438,7 +511,7 @@ class PgJobRepository(JobRepository):
                                started_at = COALESCE(started_at, granted_at), updated_at = granted_at
                           FROM grant_time
                          WHERE id = $1 AND status = 'QUEUED'
-                        RETURNING {_COLUMNS}
+                        RETURNING {_COLUMNS}, payload
                         """,
                         row["id"],
                         owner,
@@ -460,7 +533,34 @@ class PgJobRepository(JobRepository):
                         claimed.append(self._row_to_job(claimed_row))
                         user_id = claimed_row["user_id"]
                         selected_counts[user_id] = selected_counts.get(user_id, 0) + 1
-            return claimed
+            if not claimed:
+                return []
+            # Stamp every returned lease after the batch has acquired its locks.
+            # Earlier claims must not spend their lease waiting for later ones.
+            rows = await connection.fetch(
+                """
+                WITH grant_time AS MATERIALIZED (SELECT clock_timestamp() AS granted_at),
+                renewed AS (
+                    UPDATE jobs
+                       SET lease_expires_at = granted_at + make_interval(secs => $2),
+                           heartbeat_at = granted_at, updated_at = granted_at
+                      FROM grant_time
+                     WHERE id = ANY($1::text[])
+                 RETURNING jobs.*
+                ),
+                fences AS (
+                    UPDATE file_fences f
+                       SET acquired_at = j.heartbeat_at, expires_at = j.lease_expires_at
+                      FROM renewed j
+                     WHERE f.partition_name = j.partition AND f.file_id = j.file_id AND f.holder_id = j.id
+                )
+                SELECT * FROM renewed
+                """,
+                [job.id for job in claimed],
+                lease_seconds,
+            )
+            renewed_by_id = {row["id"]: self._row_to_job(row) for row in rows}
+            return [renewed_by_id[job.id] for job in claimed]
 
     async def heartbeat_jobs(
         self, *, claims: Sequence[tuple[str, int]], owner: str, lease_seconds: int
@@ -722,25 +822,20 @@ class PgJobRepository(JobRepository):
         )
 
     async def upsert_job(self, job: IndexationJob) -> IndexationJob:
+        if job.lane is not None:
+            raise ValueError("Queue jobs must be written through enqueue")
+
         row = await self.pool.fetchrow(
             f"""
             INSERT INTO jobs (
                 id, partition, file_id, user_id, status, error, error_reason,
-                started_at, completed_at, degraded_stages, filename, stage_tracking_version,
-                lane, payload, object_key, attempt, retries_used, max_attempts, lease_owner, lease_expires_at,
-                heartbeat_at, cancel_requested, available_at, priority, superseded_by
+                started_at, completed_at, degraded_stages, filename, stage_tracking_version
             )
-            VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-                COALESCE($23::timestamptz, now()), $24, $25
-            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             ON CONFLICT (id) DO UPDATE SET
-                -- History writes preserve the queue-specific fields.
-                -- Queue transitions will update their own fields atomically.
                 -- A settled job never reopens, mirroring TaskStateManager.
                 status = CASE
-                    WHEN jobs.status = ANY($26::text[]) THEN jobs.status
+                    WHEN jobs.status = ANY($13::text[]) THEN jobs.status
                     ELSE EXCLUDED.status
                 END,
                 -- The outcome is decided by whichever write settled the row, and
@@ -748,19 +843,19 @@ class PgJobRepository(JobRepository):
                 -- status alone lets a FAILED write that lost the cancel race
                 -- staple its traceback onto a row reading CANCELLED.
                 error = CASE
-                    WHEN jobs.status = ANY($26::text[]) THEN jobs.error
+                    WHEN jobs.status = ANY($13::text[]) THEN jobs.error
                     ELSE COALESCE(EXCLUDED.error, jobs.error)
                 END,
                 error_reason = CASE
-                    WHEN jobs.status = ANY($26::text[]) THEN jobs.error_reason
+                    WHEN jobs.status = ANY($13::text[]) THEN jobs.error_reason
                     ELSE COALESCE(EXCLUDED.error_reason, jobs.error_reason)
                 END,
                 completed_at = CASE
-                    WHEN jobs.status = ANY($26::text[]) THEN jobs.completed_at
+                    WHEN jobs.status = ANY($13::text[]) THEN jobs.completed_at
                     ELSE COALESCE(jobs.completed_at, EXCLUDED.completed_at)
                 END,
                 degraded_stages = CASE
-                    WHEN jobs.status = ANY($26::text[]) THEN jobs.degraded_stages
+                    WHEN jobs.status = ANY($13::text[]) THEN jobs.degraded_stages
                     ELSE EXCLUDED.degraded_stages
                 END,
                 -- Instrumentation evidence is monotonic: a positive v1
@@ -783,6 +878,7 @@ class PgJobRepository(JobRepository):
                 -- caller swallows it as a best-effort history write, and the
                 -- terminal status is silently lost.
                 updated_at = now()
+            WHERE jobs.lane IS NULL
             RETURNING {_COLUMNS}
             """,
             job.id,
@@ -797,21 +893,10 @@ class PgJobRepository(JobRepository):
             job.degraded_stages,
             job.filename,
             job.stage_tracking_version,
-            job.lane,
-            job.payload,
-            job.object_key,
-            job.attempt,
-            job.retries_used,
-            job.max_attempts,
-            job.lease_owner,
-            job.lease_expires_at,
-            job.heartbeat_at,
-            job.cancel_requested,
-            job.available_at,
-            job.priority,
-            job.superseded_by,
             _TERMINAL_STATUSES,
         )
+        if row is None:
+            raise ValueError("Queue jobs must be written through enqueue")
         return self._row_to_job(row)
 
     async def get_job(self, job_id: str) -> IndexationJob | None:
@@ -865,8 +950,8 @@ class PgJobRepository(JobRepository):
         """Page durable tasks in the same order used by the jobs UI."""
         connection = _connection if _connection is not None else self.pool
         rows = await connection.fetch(
-            """
-            SELECT jobs.* FROM jobs
+            f"""
+            SELECT {_QUALIFIED_COLUMNS} FROM jobs
             LEFT JOIN job_stage_state AS stage_progress
               ON stage_progress.task_id = jobs.id AND stage_progress.has_summary
             WHERE ($1::text[] IS NULL OR jobs.status = ANY($1::text[]))
@@ -945,7 +1030,7 @@ class PgJobRepository(JobRepository):
         actor_created_at = [created_at for _, _, created_at in actor_overlays]
         connection = _connection if _connection is not None else self.pool
         rows = await connection.fetch(
-            """
+            f"""
             WITH actor_overlays AS (
                 SELECT * FROM unnest($3::text[], $4::text[], $5::timestamptz[])
                     AS actor(task_id, status, created_at)
@@ -1005,9 +1090,11 @@ class PgJobRepository(JobRepository):
                 OFFSET $6 LIMIT $7
             )
             SELECT page.task_id,
-                   CASE WHEN jobs.id IS NULL THEN NULL::text ELSE to_jsonb(jobs)::text END AS job_json
+                   to_jsonb(history)::text AS job_json
             FROM page
-            LEFT JOIN jobs ON jobs.id = page.task_id
+            LEFT JOIN LATERAL (
+                SELECT {_COLUMNS} FROM jobs WHERE jobs.id = page.task_id
+            ) AS history ON TRUE
             ORDER BY
                 CASE
                     WHEN page.status = 'SERIALIZING' AND (
@@ -1310,8 +1397,8 @@ class PgJobRepository(JobRepository):
                     """
                     UPDATE jobs
                     SET stage_interruption_confirmed_attempt = GREATEST(
-                        COALESCE((SELECT attempt FROM job_stage_state WHERE task_id = jobs.id), 0),
-                        COALESCE((SELECT MAX(attempt) FROM job_stage_events WHERE task_id = jobs.id), 0),
+                        COALESCE((SELECT job_stage_state.attempt FROM job_stage_state WHERE task_id = jobs.id), 0),
+                        COALESCE((SELECT MAX(job_stage_events.attempt) FROM job_stage_events WHERE task_id = jobs.id), 0),
                         1
                     )
                     WHERE id = $1 AND status IN ('FAILED', 'CANCELLED')
@@ -1412,6 +1499,13 @@ class PgJobRepository(JobRepository):
             _TERMINAL_STATUSES,
             list(active_ids),
             before,
+        )
+
+    async def count_unsettled_jobs(self, *, created_before: datetime) -> int:
+        return await self.pool.fetchval(
+            "SELECT COUNT(*)::int FROM jobs WHERE status <> ALL($1::text[]) AND created_at < $2",
+            _TERMINAL_STATUSES,
+            created_before,
         )
 
     async def purge_terminal_jobs(self, *, older_than: datetime) -> int:
