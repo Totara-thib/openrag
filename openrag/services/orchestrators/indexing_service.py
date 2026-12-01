@@ -5,7 +5,7 @@ existence/workspace checks, and task dispatch. Indexing jobs are routed
 through :class:`~core.indexing.dispatcher.IndexingDispatcher` so this
 service stays Ray-free.
 
-The thin router keeps HTTP transport only: file save to disk (IO),
+The thin router keeps HTTP transport only: the upload's write to the store,
 ``request.url_for`` link building, the shared ``Depends`` auth wrappers,
 and the guards whose exact ``{"detail": ...}`` body the legacy endpoints
 returned via ``HTTPException``.
@@ -139,10 +139,13 @@ class IndexingService:
         sanitized_filename: str,
         original_filename: str | None,
         content_sha256: str | None,
+        file_size: int | None = None,
     ) -> dict:
         """Assemble the indexing metadata exactly as the legacy router did.
 
         The keys added below must match ``UPLOAD_METADATA_SERVER_KEYS`` exactly.
+        *file_size* is the size the store measured while writing the upload;
+        without it, the file at *file_path* is read for it.
         """
         metadata, dropped = strip_protected_metadata(metadata)
         if dropped:
@@ -154,8 +157,9 @@ class IndexingService:
                 "original_filename": original_filename,
             }
         )
-        file_stat = Path(file_path).stat()
-        metadata["file_size"] = _human_readable_size(file_stat.st_size)
+        if file_size is None:
+            file_size = Path(file_path).stat().st_size
+        metadata["file_size"] = _human_readable_size(file_size)
         metadata["file_id"] = file_id
         metadata["content_sha256"] = content_sha256
         metadata.update(extract_temporal_fields(metadata, temporal_fields=TEMPORAL_FIELDS))
@@ -309,6 +313,7 @@ class IndexingService:
         sanitized_filename: str,
         original_filename: str | None,
         user: dict | None,
+        file_size: int | None = None,
         workspace_ids: list[str] | None = None,
         replace: bool = False,
         content_sha256: str | None = None,
@@ -317,6 +322,10 @@ class IndexingService:
         task_id: str | None = None,
     ) -> str:
         """Assemble metadata and queue an (re)indexing job; return its task id.
+
+        *file_path* is the upload's ``source``; *file_size* and
+        *content_sha256* are what the store measured while writing it, and are
+        read from *file_path* only when not given.
 
         Workspace association happens inside the worker's ``add_file``
         after a successful index — the router only pre-validates the ids.
@@ -338,6 +347,7 @@ class IndexingService:
             sanitized_filename=sanitized_filename,
             original_filename=original_filename,
             content_sha256=content_sha256,
+            file_size=file_size,
         )
         dispatched_task_id: str | None = None
         worker_may_run = False

@@ -373,6 +373,30 @@ async def test_add_file_uses_precomputed_content_hash_when_deduplication_is_enab
 
 
 @pytest.mark.asyncio
+async def test_add_file_takes_the_size_and_hash_the_store_measured_without_reading_the_file(tmp_path):
+    # The upload routes pass both: the source is not read, and need not be a local file.
+    disp = FakeDispatcher()
+    config = SimpleNamespace(loader=SimpleNamespace(content_deduplication_enabled=True), partitions={})
+    source = str(tmp_path / "originals" / "missing.pdf")
+
+    await _service(disp=disp, config=config).add_file(
+        file_path=source,
+        file_size=2048,
+        file_id="f1",
+        partition="p1",
+        metadata={},
+        sanitized_filename="doc.pdf",
+        original_filename="doc.pdf",
+        user={"id": 7},
+        content_sha256="abc123",
+    )
+
+    md = disp.dispatched[0]["metadata"]
+    assert (md["source"], md["file_size"], md["content_sha256"]) == (source, "2.00 KB", "abc123")
+    assert disp.dispatched[0]["path"] == source
+
+
+@pytest.mark.asyncio
 async def test_add_file_hashes_non_http_input_when_digest_is_not_precomputed(tmp_path):
     f = tmp_path / "doc.txt"
     f.write_text("hello world")
