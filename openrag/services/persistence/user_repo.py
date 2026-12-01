@@ -367,6 +367,8 @@ class PgUserRepository(UserRepository):
         replacement_id: str,
         replacement_user_id: int,
         default_quota: int,
+        *,
+        file_exists: bool,
     ) -> FileSlotGrant:
         """Keep a pending-file charge across supersession in the caller's transaction."""
         user_ids = [
@@ -377,7 +379,9 @@ class PgUserRepository(UserRepository):
             )
         ]
         if not user_ids:
-            return FileSlotGrant.UNLIMITED
+            if file_exists:
+                return FileSlotGrant.UNLIMITED
+            return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
 
         # Lock affected quota counters before touching reservations, in the
         # same order used by quota reconciliation and multi-user cleanup.
@@ -402,7 +406,7 @@ class PgUserRepository(UserRepository):
         released = await self._release_locked(conn, user_ids, "id = ANY($1::text[])", superseded_ids)
         if inherited:
             return FileSlotGrant.RESERVED
-        if released:
+        if released or not file_exists:
             return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
         return FileSlotGrant.UNLIMITED
 
