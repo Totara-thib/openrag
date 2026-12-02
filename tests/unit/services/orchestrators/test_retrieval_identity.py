@@ -81,8 +81,10 @@ def test_a_search_is_described_with_its_rerank_only_when_it_reranked(rerank):
 @pytest.mark.asyncio
 async def test_the_resolved_configuration_carries_the_request_overrides_and_its_prompt():
     prompt = {"name": "ctx", "source": "named", "content_hash": "abc"}
-    public, fingerprint = await _identity().resolved_configuration(
+    identity = _identity()
+    public, fingerprint = await identity.resolved_configuration(
         ["p"],
+        configs=identity._partition_configs(),
         reranker_identities={"p": {"name": "resolved", "model": "resolved-model"}},
         top_k=3,
         similarity_threshold=0.9,

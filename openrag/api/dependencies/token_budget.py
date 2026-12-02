@@ -2,18 +2,21 @@
 
 The caller's own input (messages, tool definitions, prompt) plus the output it
 asks for must fit in the window of the endpoint that will answer
-(``api.dependencies.model_limits``); otherwise the request is refused with a
-413 before retrieval or the model is called. Retrieved context is capped
+(``api.dependencies.model_limits.token_budget``, for the endpoint
+``ChatService.resolve_chat_request`` picked); otherwise the request is refused
+with a 413 before retrieval or the model is called. Retrieved context is capped
 separately, inside what ``max_prompt_tokens_for`` leaves. Shared by the chat
 completions, text completions and retrieval-diagnostics routes.
+
+Counting is CPU work on text of the caller's choosing: the routes run
+``check_tokens_limit`` off the event loop, so a slow count delays only its own
+request.
 """
 
 import traceback
-from typing import TYPE_CHECKING
 
-from api.dependencies.model_limits import effective_max_output_tokens, get_max_model_tokens
-from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest
-from core.config import load_config
+from api.dependencies.model_limits import TokenBudget
+from api.schemas.user.chat import OpenAIChatCompletionRequest, OpenAICompletionRequest, requested_output_tokens
 from core.config.endpoints import client_llm_override, custom_endpoint_override_enabled
 from core.prompts import message_tokens, tool_definition_tokens
 from core.utils.exceptions import ServiceUnavailableError
@@ -21,14 +24,7 @@ from core.utils.logging import get_logger
 from core.utils.text import get_num_tokens
 from fastapi import HTTPException, status
 
-if TYPE_CHECKING:
-    from core.config.root import Settings
-
 logger = get_logger()
-
-
-def _runtime_config(settings: "Settings | None" = None) -> "Settings":
-    return settings if settings is not None else load_config()
 
 
 def _token_validation_unavailable(error: Exception) -> ServiceUnavailableError:
@@ -50,11 +46,15 @@ def _token_validation_unavailable(error: Exception) -> ServiceUnavailableError:
 def validate_tokens_limit(
     request: OpenAIChatCompletionRequest | OpenAICompletionRequest,
     max_tokens_allowed: int,
-    settings: "Settings | None" = None,
-    partitions: list[str] | None = None,
+    *,
+    default_output_tokens: int,
 ) -> tuple[bool, str]:
-    """Validate the token budget, raising 503 if counting is unavailable."""
-    config = _runtime_config(settings)
+    """Validate the token budget, raising 503 if counting is unavailable.
+
+    The output counted is the longest the request asks for, wherever it sets
+    it (``requested_output_tokens``), else *default_output_tokens*.
+    """
+    requested_tokens = requested_output_tokens(request) or default_output_tokens
     try:
         counter = get_num_tokens()
     except Exception as error:
@@ -70,8 +70,6 @@ def validate_tokens_limit(
         body = request.model_dump(exclude_none=True)
         messages_tokens = sum(message_tokens(m, _length_function) for m in body["messages"])
         tools_tokens = tool_definition_tokens(body, _length_function)
-        default_output_tokens = effective_max_output_tokens(config, partitions)
-        requested_tokens = request.max_tokens or default_output_tokens
         total_tokens_needed = messages_tokens + tools_tokens + requested_tokens
         if total_tokens_needed > max_tokens_allowed:
             tools_part = f"Tool definitions: {tools_tokens} tokens + " if tools_tokens else ""
@@ -86,8 +84,6 @@ def validate_tokens_limit(
 
     elif isinstance(request, OpenAICompletionRequest):
         prompt_tokens = _length_function(request.prompt)
-        default_output_tokens = effective_max_output_tokens(config, partitions)
-        requested_tokens = request.max_tokens or default_output_tokens
         total_tokens_needed = prompt_tokens + requested_tokens
         if total_tokens_needed > max_tokens_allowed:
             return False, (
@@ -103,8 +99,7 @@ def validate_tokens_limit(
 
 def apply_default_max_tokens(
     request: OpenAIChatCompletionRequest | OpenAICompletionRequest,
-    config: "Settings",
-    partitions: list[str] | None,
+    budget: TokenBudget,
 ) -> None:
     """Fill an omitted ``max_tokens`` from the endpoint that will actually answer.
 
@@ -129,43 +124,43 @@ def apply_default_max_tokens(
     llm_override = client_llm_override(getattr(request, "metadata", None))
     if llm_override.get("base_url") and custom_endpoint_override_enabled():
         return
-    request.max_tokens = effective_max_output_tokens(config, partitions)
+    request.max_tokens = budget.default_output_tokens
 
 
 def max_prompt_tokens_for(
     request: OpenAIChatCompletionRequest | OpenAICompletionRequest,
-    config: "Settings",
-    partitions: list[str] | None,
+    budget: TokenBudget,
 ) -> int | None:
     """Tokens the prompt may take on the endpoint answering this request.
 
-    Its context window (``get_max_model_tokens``: admin-set, else probed, else
-    the global fallback) minus the output budget. ``ChatService`` caps the
+    Its context window (``model_limits.context_window``: admin-set, else probed,
+    else the global fallback) minus the output budget the preflight checks. ``ChatService`` caps the
     retrieved context to what is left of it once the instructions and the
     conversation are in. ``None`` for a client-supplied endpoint, whose window
     is unknown here.
 
     Called after ``apply_default_max_tokens``, which fills ``max_tokens`` for
-    every request this function doesn't return ``None`` for.
+    every request this function doesn't return ``None`` for, so an output budget
+    is always set.
     """
     llm_override = client_llm_override(getattr(request, "metadata", None))
     if llm_override.get("base_url") and custom_endpoint_override_enabled():
         return None
-    return get_max_model_tokens(partitions=partitions, settings=config) - request.max_tokens
+    # The same output budget the preflight checks: max_completion_tokens and
+    # extra_body may ask for more than max_tokens, and the context is cut for it.
+    return budget.context_window - requested_output_tokens(request)
 
 
 def check_tokens_limit(
     request: OpenAIChatCompletionRequest | OpenAICompletionRequest,
     log,
-    settings: "Settings | None" = None,
-    partitions: list[str] | None = None,
+    budget: TokenBudget,
 ):
     """Validate token limit and raise HTTPException(413) if exceeded."""
     is_valid, error_message = validate_tokens_limit(
         request,
-        max_tokens_allowed=get_max_model_tokens(partitions=partitions, settings=settings),
-        settings=settings,
-        partitions=partitions,
+        max_tokens_allowed=budget.context_window,
+        default_output_tokens=budget.default_output_tokens,
     )
     if not is_valid:
         log.info("Request exceeds token limit", detail=error_message)

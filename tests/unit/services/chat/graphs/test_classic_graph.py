@@ -80,6 +80,7 @@ def _context(*, route: Route = Route.DOCUMENTS, **metadata) -> ChatContext:
         partitions=None if route in (Route.WEB, Route.DIRECT) else ["p"],
         llm=object(),
         payload={"messages": []},
+        partition_configs={},
     )
 
 

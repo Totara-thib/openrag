@@ -18,9 +18,11 @@ from typing import TYPE_CHECKING, Any
 from core.models.preset import resolve_partition_chat_llm
 from core.prompts import load_template_by_key
 from core.retrieval.trace import canonical_fingerprint
+from services.orchestrators.partition_service import PartitionService
 
 if TYPE_CHECKING:
     from core.config.root import Settings
+    from core.models.preset import PartitionConfig
 
 
 def public_endpoint(config: Settings, endpoint_type: str, name: str | None) -> dict[str, object]:
@@ -44,16 +46,14 @@ def static_reranker_identity(config: Settings, *, exists: bool) -> dict[str, obj
 
 
 def partition_search_identity(
-    partition_name: str,
-    configured_partitions: Mapping[str, Any],
+    partition: PartitionConfig | None,
     endpoints: Mapping[str, Any],
 ) -> tuple[str, Any | None, str | None, str]:
-    """Resolve a partition to the embedder and vector field used by search.
+    """Resolve a partition's config (``None``: a partition without one) to the embedder and vector field search uses.
 
     The last value groups the partitions searched together: the vector field,
     so the ``default`` alias and the embedder behind it share one search.
     """
-    partition = configured_partitions.get(partition_name)
     embedder_name = partition.embedder if partition is not None else "default"
     endpoint = endpoints.get(embedder_name)
     vector_field = getattr(endpoint, "vector_field", None) if endpoint is not None else None
@@ -103,7 +103,7 @@ class RetrievalIdentity:
         self._catalog_embedders = catalog_embedders
         self._static_reranker = static_reranker
 
-    def _partition_configs(self) -> dict[str, Any]:
+    def _partition_configs(self) -> dict[str, PartitionConfig]:
         return getattr(self._config, "partitions", {}) or {}
 
     def _legacy_retriever_value(self, name: str, default: Any) -> Any:
@@ -113,22 +113,28 @@ class RetrievalIdentity:
         """Describe the static reranker built at startup from ``settings.reranker``."""
         return static_reranker_identity(self._config, exists=self._static_reranker)
 
-    def _effective_contextualizer_name(self, partitions: Sequence[str]) -> str:
+    def _effective_contextualizer_name(self, partitions: Sequence[str], configs: Mapping[str, PartitionConfig]) -> str:
         """Mirror ChatService's partition LLM resolution for public metadata."""
         if not self._catalog_llms:
             return "default"
-        name = resolve_partition_chat_llm(list(partitions), self._partition_configs())
+        name = resolve_partition_chat_llm(list(partitions), configs)
         registered = getattr(getattr(self._config, "models", None), "llm", {}) or {}
         return name if name is not None and name in registered else "default"
 
-    def public_configuration(self, partitions: Sequence[str]) -> dict[str, object]:
-        """Build the stable public retrieval-setting subset used for fingerprints."""
-        configured_partitions = self._partition_configs()
+    def public_configuration(
+        self, partitions: Sequence[str], configs: Mapping[str, PartitionConfig] | None = None
+    ) -> dict[str, object]:
+        """Build the stable public retrieval-setting subset used for fingerprints.
+
+        Described from *configs*, a request's snapshot of the partition
+        settings, else the cache as it is.
+        """
+        configured_partitions = self._partition_configs() if configs is None else configs
         public_partitions: list[dict[str, object]] = []
         selected_partitions = (
             list(configured_partitions) if "all" in partitions and configured_partitions else partitions
         )
-        contextualizer_name = self._effective_contextualizer_name(partitions)
+        contextualizer_name = self._effective_contextualizer_name(partitions, configured_partitions)
         llm_registry = getattr(getattr(self._config, "models", None), "llm", {}) or {}
         contextualizer_endpoint = (
             {
@@ -139,7 +145,7 @@ class RetrievalIdentity:
             else public_endpoint(self._config, "llm", contextualizer_name)
         )
         for partition_name in sorted(set(selected_partitions)):
-            partition = configured_partitions.get(partition_name)
+            partition = PartitionService.lookup_cached_config(configured_partitions, partition_name)
             retrieval = partition.retrieval if partition is not None else self._config.retriever
             embedder_name = partition.embedder if partition is not None else "default"
             reranker_enabled = bool(
@@ -218,6 +224,7 @@ class RetrievalIdentity:
         self,
         partitions: Sequence[str],
         *,
+        configs: Mapping[str, PartitionConfig],
         reranker_identities: Mapping[str, dict[str, object]],
         top_k: int | None,
         similarity_threshold: float | None,
@@ -228,12 +235,14 @@ class RetrievalIdentity:
     ) -> tuple[dict[str, object], str]:
         """The public settings as resolved for one request, and their fingerprint.
 
+        *configs* is the partition settings the pipelines were built from.
         *reranker_identities* are the reranker endpoints the partitions'
         pipelines resolved to; the overrides are the request's. The
         contextualizer prompt is described from *contextualizer_prompt* when
-        the request already resolved it, else resolved here.
+        the request already resolved it, else resolved here, after the rest is
+        described: that lookup can yield to a refresh of the cache.
         """
-        public = self.public_configuration(partitions)
+        public = self.public_configuration(partitions, configs)
         for public_partition in public["partitions"]:
             public_retrieval = public_partition["retrieval"]
             partition_name = public_partition["name"]
@@ -251,7 +260,7 @@ class RetrievalIdentity:
         public["contextualizer_prompt"] = (
             public_prompt_identity(contextualizer_prompt)
             if contextualizer_prompt is not None
-            else await self.contextualizer_prompt_identity(partitions, strict=strict_prompt_resolution)
+            else await self.contextualizer_prompt_identity(partitions, configs, strict=strict_prompt_resolution)
         )
         return public, canonical_fingerprint(public)
 
@@ -287,7 +296,7 @@ class RetrievalIdentity:
             public_partitions = []
             for partition_name in sorted(set(selected_partitions)):
                 embedder_name, endpoint, vector_field, _group_key = partition_search_identity(
-                    partition_name, configured_partitions, endpoints
+                    PartitionService.lookup_cached_config(configured_partitions, partition_name), endpoints
                 )
                 public_partitions.append(
                     {
@@ -313,21 +322,25 @@ class RetrievalIdentity:
             configuration["rerank"] = rerank
         return configuration
 
-    def _contextualizer_prompt_name(self, partitions: Sequence[str]) -> str | None:
+    @staticmethod
+    def _contextualizer_prompt_name(partitions: Sequence[str], configs: Mapping[str, PartitionConfig]) -> str | None:
         selected = list(dict.fromkeys(partitions))
         if len(selected) != 1 or "all" in selected:
             return None
-        partition = self._partition_configs().get(selected[0])
+        partition = PartitionService.lookup_cached_config(configs, selected[0])
         return getattr(getattr(partition, "retrieval", None), "query_contextualizer_prompt_name", None)
 
     async def contextualizer_prompt_identity(
         self,
         partitions: Sequence[str],
+        configs: Mapping[str, PartitionConfig] | None = None,
         *,
         strict: bool = False,
     ) -> dict[str, str | None]:
-        """Name, source and content hash of the contextualizer prompt the partitions resolve."""
-        prompt_name = self._contextualizer_prompt_name(partitions)
+        """Name, source and content hash of the contextualizer prompt the partitions resolve in *configs*."""
+        prompt_name = self._contextualizer_prompt_name(
+            partitions, self._partition_configs() if configs is None else configs
+        )
         resolve_with_identity = getattr(self._prompt_service, "resolve_prompt_with_identity", None)
         if resolve_with_identity is not None:
             resolved = await resolve_with_identity(

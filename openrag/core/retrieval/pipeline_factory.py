@@ -8,11 +8,12 @@ resolves them from the partition configs and the model-endpoint catalog.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    from core.models.preset import PartitionConfig
     from core.rerankers.reranker import Reranker
     from core.retrieval.pipeline import RetrieverPipeline
     from core.retrieval.searcher import RetrievalSearcher
@@ -38,6 +39,7 @@ class PipelineFactory(Protocol):
         self,
         partitions: Sequence[str],
         *,
+        configs: Mapping[str, PartitionConfig] | None,
         top_k: int | None,
         similarity_threshold: float | None,
         disable_reranker: bool,
@@ -45,7 +47,9 @@ class PipelineFactory(Protocol):
     ) -> list[PipelineGroup]:
         """The configured *partitions* grouped by the pipeline that retrieves them, after the caller's overrides.
 
-        Raises ``PartitionNotFoundError`` for a partition with no config.
+        Read from *configs*, a request's snapshot of the partition settings,
+        else from the cache as it is. Raises ``PartitionNotFoundError`` for a
+        partition with no config.
         """
         ...
 

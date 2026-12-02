@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from core.chat.routing import Route
@@ -20,6 +21,7 @@ from core.retrieval.trace import RetrievalDiagnosticsContext, RetrievalTraceBuil
 if TYPE_CHECKING:
     from core.chat.scope import Scope
     from core.models.chunk import Chunk
+    from core.models.preset import PartitionConfig
     from core.websearch import WebResult
     from services.capabilities.web_search import WebSearch
     from services.orchestrators.retrieval_service import RetrievalService
@@ -43,12 +45,15 @@ class SourceRetriever:
         overrides: dict[str, Any],
         trace: RetrievalTraceBuilder | None = None,
         resolved_plan: Any = None,
+        partition_configs: Mapping[str, PartitionConfig] | None = None,
     ) -> tuple[list[Chunk], list[WebResult]]:
         """The chunks and the web results, each empty when the route doesn't search it.
 
         *top_k* caps the chunks (map-reduce sets it), *retrieval_top_k* and
-        *overrides* are the request's diagnostic retrieval settings, and
-        *resolved_plan* the retrieval plan already resolved for the trace.
+        *overrides* are the request's diagnostic retrieval settings,
+        *resolved_plan* the retrieval plan already resolved for the trace, and
+        *partition_configs* the request's snapshot of the partition settings the
+        pipelines are built from (``None``: the cache, refreshed first).
         """
         if not route.has_documents:
             return [], await self._web.search([q.query for q in queries.query_list])
@@ -60,6 +65,7 @@ class SourceRetriever:
             overrides=overrides,
             trace=trace,
             resolved_plan=resolved_plan,
+            partition_configs=partition_configs,
         )
         if not route.has_web:
             return await documents, []
@@ -75,6 +81,7 @@ class SourceRetriever:
         overrides: dict[str, Any],
         trace: RetrievalTraceBuilder | None,
         resolved_plan: Any,
+        partition_configs: Mapping[str, PartitionConfig] | None,
     ):
         return self._retrieval.retrieve_multi(
             partitions=scope.partitions,
@@ -82,6 +89,7 @@ class SourceRetriever:
             top_k=top_k,
             retrieval_top_k=retrieval_top_k,
             filter_params=scope.filter_params(traced=trace is not None),
+            partition_configs=partition_configs,
             **overrides,
             **({"trace": trace} if trace is not None else {}),
             **({"resolved_plan": resolved_plan} if resolved_plan is not None else {}),
@@ -98,6 +106,7 @@ class SourceRetriever:
         overrides: dict[str, Any],
         configuration_fingerprint: str,
         resolved_plan: Any = None,
+        partition_configs: Mapping[str, PartitionConfig] | None = None,
     ) -> None:
         """Retrieve the original query into a separate trace, recorded under ``trace.comparisons``."""
         diagnostics = trace.diagnostics
@@ -122,6 +131,7 @@ class SourceRetriever:
                 overrides=overrides,
                 trace=shadow,
                 resolved_plan=resolved_plan,
+                partition_configs=partition_configs,
             )
         except Exception as error:  # noqa: BLE001 - comparison is optional telemetry
             status = "error"

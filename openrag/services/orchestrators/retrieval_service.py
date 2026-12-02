@@ -33,10 +33,13 @@ from core.retrieval.trace import (
 from core.utils.consts import MAX_RERANK_CANDIDATES
 from core.utils.exceptions import ServiceUnavailableError
 from core.utils.logging import get_logger
+from services.orchestrators.partition_service import PartitionService
+from services.orchestrators.retrieval_identity import partition_search_identity
 
 if TYPE_CHECKING:
     from core.config.root import Settings
     from core.models.chunk import Chunk
+    from core.models.preset import PartitionConfig
     from core.models.query import SearchQueries
     from core.rerankers.reranker import Reranker
     from core.retrieval.pipeline_factory import PipelineFactory, PipelineGroup
@@ -52,9 +55,16 @@ def _chunk_key(c: Chunk):
 
 @dataclass(frozen=True, slots=True)
 class ResolvedRetrievalPlan:
+    """The pipelines a request retrieves with, and the description of the settings they were built from.
+
+    *vector_fields* maps each concrete partition to the vector field it is
+    searched on, read from the same partition settings as the pipelines.
+    """
+
     groups: tuple[PipelineGroup, ...]
     public_configuration: dict[str, object]
     configuration_fingerprint: str
+    vector_fields: dict[str, str | None]
 
 
 class RetrievalService:
@@ -77,7 +87,7 @@ class RetrievalService:
         self._config = config
         self._preset_service = preset_service
 
-    def _partition_configs(self) -> dict[str, Any]:
+    def _partition_configs(self) -> dict[str, PartitionConfig]:
         return getattr(self._config, "partitions", {}) or {}
 
     async def refresh_partition_configs(self) -> None:
@@ -164,17 +174,33 @@ class RetrievalService:
         contextualizer_prompt: object | None = None,
         build_execution: bool = True,
         strict_prompt_resolution: bool = False,
+        partition_configs: Mapping[str, PartitionConfig] | None = None,
     ) -> ResolvedRetrievalPlan:
-        """Resolve executable pipelines and their public identity once."""
-        await self.refresh_partition_configs()
+        """Resolve executable pipelines and their public identity once.
+
+        *partition_configs* is the request's snapshot of the partition settings
+        (``ChatRequest.partition_configs``); without one the cache is refreshed
+        and copied here. Pipelines, routing and the public description are all
+        read from it, before the prompt lookup below can yield to a refresh.
+        """
+        if partition_configs is None:
+            await self.refresh_partition_configs()
+            partition_configs = self._partition_configs().copy()
+        configs = partition_configs
         requested = list(partitions)
+        selected = self._selected_partitions(requested, configs)
+        endpoints = getattr(getattr(self._config, "models", None), "embedder", {}) or {}
+        vector_fields = {
+            name: partition_search_identity(cfg, endpoints)[2]
+            for name in selected
+            if (cfg := PartitionService.lookup_cached_config(configs, name)) is not None
+        }
         reranker_identities: dict[str, dict[str, object]] = {}
         groups: list[PipelineGroup] = []
 
         if not build_execution:
-            configs = self._partition_configs()
-            for partition_name in self._selected_partitions(requested):
-                partition = configs.get(partition_name)
+            for partition_name in selected:
+                partition = PartitionService.lookup_cached_config(configs, partition_name)
                 retrieval = partition.retrieval if partition is not None else self._config.retriever
                 reranker_enabled = getattr(
                     retrieval,
@@ -190,6 +216,7 @@ class RetrievalService:
         else:
             groups = self._pipeline_groups(
                 requested,
+                configs,
                 top_k=top_k,
                 similarity_threshold=similarity_threshold,
                 disable_reranker=disable_reranker,
@@ -204,6 +231,7 @@ class RetrievalService:
 
         public, fingerprint = await self._identity.resolved_configuration(
             requested,
+            configs=configs,
             reranker_identities=reranker_identities,
             top_k=top_k,
             similarity_threshold=similarity_threshold,
@@ -216,30 +244,40 @@ class RetrievalService:
             groups=tuple(groups),
             public_configuration=public,
             configuration_fingerprint=fingerprint,
+            vector_fields=vector_fields,
         )
 
-    def _selected_partitions(self, partitions: Sequence[str]) -> list[str]:
+    @staticmethod
+    def _selected_partitions(partitions: Sequence[str], configs: Mapping[str, PartitionConfig]) -> list[str]:
         """The concrete partitions a request names, each once.
 
         ``"all"`` only reaches this layer post-authorization (a SUPER_ADMIN_MODE
         admin; regular users are already expanded to their memberships upstream),
-        so every hydrated partition is in scope.
+        so every partition of *configs* is in scope.
         """
         if "all" in partitions:
-            return list(self._partition_configs())
+            return list(configs)
         return list(dict.fromkeys(partitions))
 
-    def _pipeline_groups(self, partitions: Sequence[str], **overrides: Any) -> list[PipelineGroup]:
-        """The concrete partitions grouped by the pipeline that retrieves them.
+    def _pipeline_groups(
+        self,
+        partitions: Sequence[str],
+        configs: Mapping[str, PartitionConfig] | None = None,
+        **overrides: Any,
+    ) -> list[PipelineGroup]:
+        """The concrete partitions grouped by the pipeline that retrieves them, built from *configs*.
 
         See ``PipelineFactory.pipeline_groups`` for the grouping. The groups'
-        lists are fused with RRF by the caller.
+        lists are fused with RRF by the caller. Without *configs*, the cache as
+        it is.
         """
-        selected = self._selected_partitions(partitions)
+        if configs is None:
+            configs = self._partition_configs()
+        selected = self._selected_partitions(partitions, configs)
         if not selected:
             # No partition to retrieve from: nothing to search.
             return []
-        return self._pipelines.pipeline_groups(selected, **overrides)
+        return self._pipelines.pipeline_groups(selected, configs=configs, **overrides)
 
     @staticmethod
     def _keep_requested_scope(partitions: Sequence[str], groups: list[PipelineGroup]) -> list[PipelineGroup]:
@@ -253,7 +291,7 @@ class RetrievalService:
         """The retrieval preset of a search scoped to exactly one configured partition, else ``None``."""
         if len(partitions) != 1:
             return None
-        partition_cfg = self._partition_configs().get(partitions[0])
+        partition_cfg = PartitionService.lookup_cached_config(self._partition_configs(), partitions[0])
         return partition_cfg.retrieval if partition_cfg is not None else None
 
     def _search_reranker(self, partitions: list[str]) -> tuple[Reranker, dict[str, object]]:
@@ -659,19 +697,25 @@ class RetrievalService:
         disable_reranker: bool = False,
         disable_expansion: bool = False,
         resolved_plan: ResolvedRetrievalPlan | None = None,
+        partition_configs: Mapping[str, PartitionConfig] | None = None,
     ) -> list[Chunk]:
         """Every sub-query in parallel over each partition group, fused with RRF.
 
         The one document-retrieval path: chat and completions reach it through
         ``SourceRetriever``. The groups come from *resolved_plan* when the
-        caller resolved one for the trace, else they are built here.
+        caller resolved one for the trace, else they are built here from
+        *partition_configs*, the request's snapshot of the partition settings
+        (``None``: the cache, refreshed first).
         """
         if resolved_plan is None:
-            await self.refresh_partition_configs()
+            if partition_configs is None:
+                await self.refresh_partition_configs()
+                partition_configs = self._partition_configs()
             groups = self._keep_requested_scope(
                 partitions,
                 self._pipeline_groups(
                     partitions,
+                    partition_configs,
                     top_k=retrieval_top_k,
                     similarity_threshold=similarity_threshold,
                     disable_reranker=disable_reranker,

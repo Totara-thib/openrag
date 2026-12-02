@@ -15,15 +15,15 @@ therefore applies to the next request with nothing to invalidate.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from core.retrieval.pipeline import RetrieverPipeline
 from core.retrieval.pipeline_factory import PipelineGroup
 from core.retrieval.retriever import Retriever
-from core.utils.exceptions import PartitionNotFoundError
 from core.utils.logging import get_logger
+from services.orchestrators.partition_service import PartitionService
 from services.orchestrators.retrieval_identity import (
     RetrievalIdentity,
     partition_search_identity,
@@ -85,14 +85,8 @@ class RetrievalPipelineFactory:
         self._searcher_factory = searcher_factory
         self._reranker_factory = reranker_factory
 
-    def _partition_configs(self) -> dict[str, Any]:
+    def _partition_configs(self) -> dict[str, PartitionConfig]:
         return getattr(self._config, "partitions", {}) or {}
-
-    def _require_partition_config(self, partition: str) -> PartitionConfig:
-        partitions = self._partition_configs()
-        if partition not in partitions:
-            raise PartitionNotFoundError(f"Partition '{partition}' does not exist.")
-        return partitions[partition]
 
     def _legacy_retriever_value(self, name: str, default: Any) -> Any:
         return getattr(self._config.retriever, name, default)
@@ -103,7 +97,7 @@ class RetrievalPipelineFactory:
     def reranker(self, name: str | None, partition: str) -> tuple[Reranker | None, dict[str, object]]:
         """Effective reranker for one partition's retrieval pipeline.
 
-        Resolution order — mirrors ``ChatService._resolve_llm``:
+        Resolution order — mirrors ``ChatService.resolve_chat_request``:
 
         1. The partition's configured ``reranker`` endpoint, resolved fresh via
            the model-endpoint catalog factory so a rename/promotion of that
@@ -184,7 +178,9 @@ class RetrievalPipelineFactory:
         endpoints = getattr(self._config.models, "embedder", None) or {}
         groups: dict[str, tuple[str, list[str]]] = {}
         for partition in expanded:
-            embedder, _endpoint, _vector_field, group_key = partition_search_identity(partition, configs, endpoints)
+            embedder, _endpoint, _vector_field, group_key = partition_search_identity(
+                PartitionService.lookup_cached_config(configs, partition), endpoints
+            )
             groups.setdefault(group_key, (embedder, []))[1].append(partition)
         if len(groups) == 1:
             # Keep the caller's partitions, so "all" stays unscoped.
@@ -256,6 +252,7 @@ class RetrievalPipelineFactory:
         self,
         partitions: Sequence[str],
         *,
+        configs: Mapping[str, PartitionConfig] | None = None,
         top_k: int | None = None,
         similarity_threshold: float | None = None,
         disable_reranker: bool = False,
@@ -271,13 +268,17 @@ class RetrievalPipelineFactory:
         the caller's overrides) build the same pipeline, so one retrieval serves
         them all: one query embedding, one search over all of them, one rerank
         pass, and their chunks compete on score rather than being fused by rank.
+
+        *configs* is the request's snapshot of the partition settings; without
+        it, the cache as it is.
         """
-        configs = self._partition_configs()
+        if configs is None:
+            configs = self._partition_configs()
         endpoints = getattr(self._config.models, "embedder", None) or {}
         grouped: dict[tuple[str, _PipelineSettings], tuple[str, list[str]]] = {}
         for partition in partitions:
-            partition_cfg = self._require_partition_config(partition)
-            embedder, _endpoint, _vector_field, search_key = partition_search_identity(partition, configs, endpoints)
+            partition_cfg = PartitionService.require_cached_config(configs, partition)
+            embedder, _endpoint, _vector_field, search_key = partition_search_identity(partition_cfg, endpoints)
             settings = self._pipeline_settings(
                 partition_cfg,
                 top_k=top_k,

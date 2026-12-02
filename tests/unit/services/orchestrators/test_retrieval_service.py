@@ -1516,3 +1516,76 @@ async def test_dropped_partition_is_named_in_the_log():
     assert dropped, f"the dropped partition was not logged: {messages}"
     assert "RuntimeError" in dropped[0]
     assert "healthy" not in dropped[0], "only the failed partition should be named"
+
+
+class _RefreshingPromptService:
+    """A prompt service during whose lookup another request refreshes the partition configs."""
+
+    def __init__(self, resolved: str):
+        self._resolved = resolved
+        self.refresh = lambda: None
+
+    async def resolve_prompt(self, prompt_type, names=None):
+        self.refresh()
+        return self._resolved
+
+
+@pytest.mark.asyncio
+async def test_resolved_plan_describes_the_settings_its_pipelines_were_built_from():
+    """The contextualizer prompt lookup is the plan's one await after the partition
+    settings are read, and a refresh can land during it. The pipelines, the vector
+    fields and the public description are those of the settings read before it."""
+    prompt_service = _RefreshingPromptService("Rewrite the question")
+    svc, searchers = _grouping_svc(
+        [_partition(name="p1", retrieval=RetrievalPipelineConfig(rrf_k=11))],
+        {"embed-a": "vector_embed_a", "embed-b": "vector_embed_b"},
+        prompt_service=prompt_service,
+    )
+    prompt_service.refresh = lambda: svc._config.partitions.update(
+        p1=_partition(name="p1", embedder="embed-b", retrieval=RetrievalPipelineConfig(rrf_k=7))
+    )
+
+    plan = await svc.resolve_retrieval_plan(["p1"])
+
+    (group,) = plan.groups
+    assert group.pipeline.rrf_k == 11
+    assert plan.vector_fields == {"p1": "vector_embed_a"}
+    (public,) = plan.public_configuration["partitions"]
+    assert public["embedder"]["name"] == "embed-a"
+    assert public["retrieval"]["rrf_k"] == 11
+    assert "embed-b" not in searchers
+
+    next_plan = await svc.resolve_retrieval_plan(["p1"])
+    assert next_plan.vector_fields == {"p1": "vector_embed_b"}
+    (next_public,) = next_plan.public_configuration["partitions"]
+    assert next_public["embedder"]["name"] == "embed-b"
+    assert next_public["retrieval"]["rrf_k"] == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["plan", "retrieve"])
+async def test_the_request_snapshot_is_retrieved_from_without_a_refresh(path):
+    """Given the request's snapshot, retrieval reads it: a newer cache, or a refresh, does not apply."""
+    snapshot = {"p1": _partition(name="p1", embedder="embed-a")}
+    svc, searchers = _grouping_svc(
+        [_partition(name="p1", embedder="embed-b")],
+        {"embed-a": "vector_embed_a", "embed-b": "vector_embed_b"},
+    )
+    svc._preset_service = SwappingPresetService(svc._config, "embed-b")
+
+    if path == "plan":
+        plan = await svc.resolve_retrieval_plan(
+            ["p1"], contextualizer_prompt=_CONTEXTUALIZER_PROMPT, partition_configs=snapshot
+        )
+        assert plan.vector_fields == {"p1": "vector_embed_a"}
+        assert plan.public_configuration["partitions"][0]["embedder"]["name"] == "embed-a"
+    else:
+        await svc.retrieve_multi(
+            partitions=["p1"],
+            search_queries=SearchQueries(query_list=[Query(query="q")]),
+            partition_configs=snapshot,
+        )
+        assert searchers["embed-a"].search_calls
+
+    assert svc._preset_service.refreshes == 0
+    assert "embed-b" not in searchers

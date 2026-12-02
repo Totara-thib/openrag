@@ -24,6 +24,7 @@ from core.utils.exceptions import ConfigError, NoIndexableContentError, Pipeline
 from core.utils.logging import get_logger
 from core.vector_stores.vector_store import VectorStore
 from core.vlm.vlm import VLM
+from services.storage.originals import markdown_sidecar_path
 from services.workers.embedder_provenance import embedder_provenance
 from services.workers.stages._common import run_with_optional_timeout
 from services.workers.stages.caption import caption_stage, drop_uncaptioned_image_refs
@@ -153,7 +154,8 @@ class IndexingPipeline:
     # upload, for inspecting parser output.
     save_markdown: bool = False
     # ``paths.data_dir``. The markdown copy is only written for uploads stored
-    # under it; anything else (e.g. MCP ``index_url`` temp downloads) is skipped.
+    # under it; anything else (a file stored under an earlier ``data_dir``) is
+    # skipped.
     data_dir: Path | None = None
 
     async def run(
@@ -223,6 +225,7 @@ class IndexingPipeline:
             and document.content_type
             in {
                 DocumentType.CSV,
+                DocumentType.XLS,
                 DocumentType.XLSX,
             }
         ):
@@ -883,22 +886,14 @@ def build_indexing_pipeline(
     )
 
 
-def markdown_sidecar_path(source_path: str | Path) -> Path:
-    """Path of the ``SAVE_MARKDOWN`` copy for an upload stored at ``source_path``.
-
-    The suffix is appended rather than swapped so a markdown upload is never
-    overwritten.
-    """
-    return Path(f"{source_path}.md")
-
-
 async def _save_markdown(row: MutableMapping[str, Any], data_dir: Path | None) -> None:
     """Write the parsed markdown to ``<upload>.md`` next to the stored upload.
 
     Runs after captioning, so image descriptions are already in the text. Rows
-    without a ``source_path`` have nowhere to write, and a ``source_path``
-    outside ``data_dir`` (an MCP ``index_url`` temp download) would leave the
-    copy under a random name in a node's temp dir, so both are skipped.
+    without a ``source_path`` have nowhere to write, and a copy next to a
+    ``source_path`` outside ``data_dir`` (a file stored under an earlier
+    ``data_dir``, or a URL MCP indexed before it downloaded there) would land
+    where nothing cleans up, so both are skipped.
     Rendering and writing run together off the event loop. Best effort: a
     debugging copy must never fail the file, so an error in either is only
     logged.

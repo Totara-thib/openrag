@@ -28,7 +28,7 @@ class _FakeOp:
 
 
 def test_revision_chain(migration) -> None:
-    assert migration.down_revision == "a2b3c4d5e6f7"
+    assert migration.down_revision == "d9f1c27b5e40"
 
 
 def test_upgrade_drops_the_four_fields_from_retrieval_presets_only(monkeypatch, migration) -> None:

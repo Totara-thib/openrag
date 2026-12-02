@@ -203,19 +203,25 @@ async def test_query_contextualizer_name_from_retrieval_preset_reaches_resolver(
 
     payload = json.dumps({"query_list": [{"query": "rewritten", "temporal_filters": None}]})
     rec = RecordingPromptService()
+    configs = {"p": SimpleNamespace(retrieval=SimpleNamespace(query_contextualizer_prompt_name="myctx"))}
     ctx = _contextualizer(
-        llm=FakeLLM(chat_responses=[payload, payload]),
+        llm=FakeLLM(chat_responses=[payload, payload, payload]),
         mode="ChatBotRag",
         prompt_service=rec,
-        partitions={"p": SimpleNamespace(retrieval=SimpleNamespace(query_contextualizer_prompt_name="myctx"))},
+        # The live cache names another prompt: the request's configs win.
+        partitions={"p": SimpleNamespace(retrieval=SimpleNamespace(query_contextualizer_prompt_name="live"))},
     )
 
-    await ctx.contextualize([{"role": "user", "content": "q"}], partitions=["p"])
+    await ctx.contextualize([{"role": "user", "content": "q"}], partitions=["p"], configs=configs)
     assert ("query_contextualizer", ("myctx",)) in rec.calls
 
     rec.calls.clear()
-    await ctx.contextualize([{"role": "user", "content": "q"}], partitions=["p", "q"])
+    await ctx.contextualize([{"role": "user", "content": "q"}], partitions=["p", "q"], configs=configs)
     assert ("query_contextualizer", (None,)) in rec.calls  # no single owning partition
+
+    rec.calls.clear()
+    await ctx.contextualize([{"role": "user", "content": "q"}], partitions=["p"])
+    assert ("query_contextualizer", (None,)) in rec.calls  # no configs given: the default prompt
 
 
 @pytest.mark.asyncio

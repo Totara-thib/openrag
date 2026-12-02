@@ -1,22 +1,20 @@
 """The context window and output budget of the LLM endpoint answering a request.
 
-``get_max_model_tokens`` resolves the window in three tiers: the endpoint's
+``context_window`` resolves the window in three tiers: the endpoint's
 admin-configured ``max_llm_context_size``, else the ``max_model_len`` its
 ``/v1/models`` reported (probed by ``prime_max_model_tokens`` at startup and
 after every endpoint write, cached per endpoint name), else the global
-``llm_context`` fallback. The endpoint is the partition's ``chat_llm`` when the
-request's partitions agree on one (``resolve_partition_chat_llm``, the rule
-``ChatService`` answers with), else the ``"default"`` alias.
+``llm_context`` fallback. The endpoint is the one ``ChatService.resolve_chat_request``
+picked to answer the request, so the budget checked and the model called agree.
 
 The probe cache is process state: the API's lifespan primes it, and the admin
 model-endpoint routes invalidate and re-prime it.
 """
 
 import asyncio
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from core.config import load_config
-from core.models.preset import resolve_partition_chat_llm
 from core.utils.logging import get_logger
 from openai import AsyncOpenAI
 
@@ -36,7 +34,7 @@ async def get_openai_models(base_url: str, api_key: str, timeout: float = 30):
 # Auto-probed max model token limits, keyed by LLM endpoint registry name.
 # Populated by ``prime_max_model_tokens`` which the application lifespan
 # invokes during startup, once the model-endpoint registry is loaded. It is
-# only the *middle* tier of ``get_max_model_tokens``: an admin-configured
+# only the *middle* tier of ``context_window``: an admin-configured
 # context size on the resolved LLM endpoint takes precedence, and
 # ``config.llm_context`` is the final fallback.
 _max_model_tokens_by_name: dict[str, int] = {}
@@ -92,7 +90,7 @@ def invalidate_max_model_tokens() -> None:
     endpoint costs its full timeout).
 
     Clearing here collapses that window: until the refresh lands,
-    ``get_max_model_tokens`` falls through to the endpoint's admin-configured
+    ``context_window`` falls through to the endpoint's admin-configured
     size (still read live from the registry, so unaffected) or the global
     ``llm_context`` fallback — an intentionally conservative "not probed yet",
     the same state the cache is in before startup priming, rather than a
@@ -186,7 +184,7 @@ async def _fetch_max_model_tokens(
     Returns ``None`` — not a fallback value — when the endpoint is
     unreachable, doesn't serve ``model_id``, or doesn't report
     ``max_model_len``: this probes a single endpoint among potentially many,
-    so the fallback decision belongs to the caller (``get_max_model_tokens``),
+    so the fallback decision belongs to the caller (``context_window``),
     not this helper.
 
     *timeout* defaults to ``get_openai_models``' own when omitted; callers that
@@ -218,64 +216,51 @@ async def _fetch_max_model_tokens(
         return None
 
 
-def resolve_llm_endpoint_name(config: "Settings", partitions: list[str] | None) -> str:
-    """Effective LLM endpoint registry name for *partitions*.
+def context_window(config: "Settings", endpoint_name: str | None) -> int:
+    """The context window of LLM endpoint *endpoint_name*, ``None`` for the static default LLM.
 
-    Delegates to ``resolve_partition_chat_llm`` — the same consensus rule
-    ``ChatService._resolve_llm`` uses to pick the LLM that actually answers
-    the request — so the token preflight is checked against the budget of the
-    model that will really be called, not always the global default. Falls
-    back to the ``"default"`` alias (see ``ModelEndpointService``) when no
-    single partition-scoped endpoint applies.
-
-    A partition's ``chat_llm`` can also go **stale** — the endpoint it names
-    may have been deleted or renamed after assignment (nothing cascades the
-    reference). ``ChatService._resolve_llm`` handles that by catching the
-    factory ``KeyError`` and answering with the catalog default; the preflight
-    must converge on the same endpoint, otherwise it would check the request
-    against the global budget while a differently-sized default endpoint
-    answers it. So an unresolvable name falls back to ``"default"`` here too.
+    Precedence: the endpoint's admin-configured ``max_llm_context_size``
+    (editable in the admin UI), else the ``max_model_len`` it reported on
+    ``/v1/models`` (see ``prime_max_model_tokens``, cached per endpoint name),
+    else the global ``llm_context`` fallback.
     """
-    name = resolve_partition_chat_llm(partitions, config.partitions)
-    if name is None or name not in config.models.llm:
-        return "default"
-    return name
+    if endpoint_name is not None:
+        configured = config.models.llm_context_size(endpoint_name)
+        if configured is not None:
+            return configured
+        probed = _max_model_tokens_by_name.get(endpoint_name)
+        if probed is not None and probed > 0:
+            return probed
+    return int(config.llm_context.max_llm_context_size)
 
 
-def effective_max_output_tokens(config: "Settings", partitions: list[str] | None = None) -> int:
-    """Default output-token budget: the resolved LLM endpoint's admin-configured
-    value when set, else the global ``llm_context`` fallback."""
-    configured = config.models.llm_output_tokens(resolve_llm_endpoint_name(config, partitions))
-    return configured or int(config.llm_context.max_output_tokens)
+class TokenBudget(NamedTuple):
+    """The window of the endpoint answering a request, and the output it gives an answer by default."""
+
+    context_window: int
+    default_output_tokens: int
 
 
-def get_max_model_tokens(partitions: list[str] | None = None, settings: "Settings | None" = None) -> int:
-    """Effective max context size for the token preflight.
+def token_budget(config: "Settings", endpoint_name: str | None) -> TokenBudget:
+    """The budget of the endpoint ``ChatService.resolve_chat_request`` picked for a request.
 
-    Precedence: the resolved LLM endpoint's admin-configured
-    ``max_llm_context_size`` (editable in the admin UI; resolved from the
-    partition's ``chat_llm`` endpoint when the request is scoped to partitions
-    that agree on one, else the "default" endpoint) > the value auto-probed
-    from that same endpoint's ``/v1/models`` at startup (see
-    ``prime_max_model_tokens`` — cached per endpoint name, not just the
-    default) > the global ``llm_context`` fallback.
+    Taking the endpoint the request was resolved to, rather than resolving it
+    again from the partitions, keeps the budget checked and the model that
+    answers the same one, even when a preset change lands in between. The
+    default output is the endpoint's admin-configured value, else the global
+    ``llm_context`` fallback.
     """
-    config = _runtime_config(settings)
-    name = resolve_llm_endpoint_name(config, partitions)
-    configured = config.models.llm_context_size(name)
-    if configured is not None:
-        return configured
-    probed = _max_model_tokens_by_name.get(name)
-    return probed or int(config.llm_context.max_llm_context_size)
+    configured = config.models.llm_output_tokens(endpoint_name) if endpoint_name is not None else None
+    return TokenBudget(context_window(config, endpoint_name), configured or int(config.llm_context.max_output_tokens))
 
 
 __all__ = [
-    "effective_max_output_tokens",
-    "get_max_model_tokens",
+    "TokenBudget",
+    "context_window",
     "get_openai_models",
     "invalidate_max_model_tokens",
     "max_model_tokens_probe_pending",
     "prime_max_model_tokens",
     "probed_max_model_tokens",
-    "resolve_llm_endpoint_name",
+    "token_budget",
 ]

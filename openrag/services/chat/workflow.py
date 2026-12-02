@@ -9,13 +9,14 @@ of how the workflow finds the sources. The ``classic`` graph
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from core.llm.llm import LLM
     from core.models.chat import ChatOptions
+    from core.models.preset import PartitionConfig
     from services.orchestrators.answer_service import PreparedAnswer
 
 #: Builds the client's source entries from the documents and the web results
@@ -32,6 +33,10 @@ class ChatRequest:
     that answers. *max_prompt_tokens* is what that model's window leaves for
     the prompt, ``None`` when the window is unknown. *started* is when the
     request reached the service (``time.perf_counter``), for the trace's total.
+    *partition_configs* is the partition cache as it stood when the request
+    arrived (``ChatService.resolve_chat_request``): a workflow reads every
+    partition setting from it, never from the live cache, so the whole request
+    runs on one version of them.
     """
 
     partitions: list[str] | None
@@ -40,6 +45,7 @@ class ChatRequest:
     llm: LLM
     prepare_sources: PrepareSources
     started: float
+    partition_configs: Mapping[str, PartitionConfig]
     request_id: str | None = None
     max_prompt_tokens: int | None = None
 

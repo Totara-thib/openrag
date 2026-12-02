@@ -22,6 +22,7 @@ from api.dependencies.auth import (
     current_user_or_admin_partitions_list,
 )
 from api.dependencies.llm import get_partition_name, truncate
+from api.dependencies.model_limits import token_budget
 from api.dependencies.retrieval_diagnostics import get_retrieval_diagnostics_guard
 from api.dependencies.token_budget import apply_default_max_tokens, check_tokens_limit, max_prompt_tokens_for
 from api.routers.user.source_links import build_document_source_link
@@ -243,9 +244,13 @@ async def openai_chat_completion(
     # Resolve the output budget now that the answering endpoint is known, so the
     # preflight below and the payload sent downstream both use the resolved
     # endpoint's budget rather than the default endpoint's.
-    apply_default_max_tokens(request, config, partitions)
-    check_tokens_limit(request, log, config, partitions=partitions)
-    max_prompt_tokens = max_prompt_tokens_for(request, config, partitions)
+    resolved = service.resolve_chat_request(partitions)
+    budget = token_budget(config, resolved.endpoint_name)
+    apply_default_max_tokens(request, budget)
+    # Counting tokens is CPU work on text of the caller's choosing: run it off
+    # the event loop so a slow count delays only this request.
+    await asyncio.to_thread(check_tokens_limit, request, log, budget)
+    max_prompt_tokens = max_prompt_tokens_for(request, budget)
 
     def prep(docs, web):
         return __prepare_sources(request2, docs, web)
@@ -261,6 +266,7 @@ async def openai_chat_completion(
                     model_name=model_name,
                     request_id=getattr(request2.state, "request_id", None),
                     max_prompt_tokens=max_prompt_tokens,
+                    resolved_request=resolved,
                 ):
                     yield sse_line
             except asyncio.CancelledError:
@@ -285,6 +291,7 @@ async def openai_chat_completion(
         model_name=model_name,
         request_id=getattr(request2.state, "request_id", None),
         max_prompt_tokens=max_prompt_tokens,
+        resolved_request=resolved,
     )
     log.debug("Returning non-streaming completion chunk.")
     return JSONResponse(content=chunk)
@@ -379,14 +386,18 @@ async def openai_completion(
     # Resolve the output budget now that the answering endpoint is known, so the
     # preflight below and the payload sent downstream both use the resolved
     # endpoint's budget rather than the default endpoint's.
-    apply_default_max_tokens(request, config, partitions)
-    check_tokens_limit(request, log, config, partitions=partitions)
+    resolved = service.resolve_chat_request(partitions)
+    budget = token_budget(config, resolved.endpoint_name)
+    apply_default_max_tokens(request, budget)
+    # Off the event loop, as in openai_chat_completion.
+    await asyncio.to_thread(check_tokens_limit, request, log, budget)
 
     resp = await service.complete(
         partitions=partitions,
         payload=request.model_dump(exclude_none=True),
         prepare_sources=lambda docs, _web: __prepare_sources(request2, docs),
-        max_prompt_tokens=max_prompt_tokens_for(request, config, partitions),
+        max_prompt_tokens=max_prompt_tokens_for(request, budget),
+        resolved_request=resolved,
     )
     log.debug("Returning completion response.")
     return JSONResponse(content=resp)

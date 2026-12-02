@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from core.config.root import Settings
     from core.llm.llm import LLM
     from core.models.chat import ChatOptions
+    from core.models.preset import PartitionConfig
     from services.capabilities.contextualize import QueryContextualizer
     from services.capabilities.retrieve import SourceRetriever
     from services.capabilities.scope import ScopeResolver
@@ -68,7 +69,9 @@ class ChatContext:
     workspace or attachments narrow it (``scope``). *payload* is the request
     as the client sent it; the steps only read its tool definitions.
     *max_prompt_tokens* is what the answering model's window leaves for the
-    prompt, ``None`` when the window is unknown.
+    prompt, ``None`` when the window is unknown. *partition_configs* is the
+    request's snapshot of the partition settings (``ChatRequest``): the steps
+    read the partitions' settings from it, not from the live cache.
     """
 
     options: ChatOptions
@@ -76,6 +79,7 @@ class ChatContext:
     partitions: list[str] | None
     llm: LLM
     payload: dict
+    partition_configs: Mapping[str, PartitionConfig]
     trace: RetrievalTraceBuilder | None = None
     max_prompt_tokens: int | None = None
 
@@ -156,7 +160,9 @@ class ClassicSteps:
         workspace a 404, before any search runs.
         """
         request_messages = state["request_messages"]
-        messages = history_window(request_messages, self._prompt_settings.chat_history_depth(ctx.partitions))
+        messages = history_window(
+            request_messages, self._prompt_settings.chat_history_depth(ctx.partitions, ctx.partition_configs)
+        )
         custom_prompt, messages = split_leading_system_prompt(request_messages, messages)
         if not messages:
             raise ValidationError("Request must contain at least one non-system message")
@@ -215,7 +221,11 @@ class ClassicSteps:
 
         messages = state["messages"]
         queries = await self._contextualizer.contextualize(
-            messages, llm=ctx.llm, partitions=state["scope"].partitions, trace=trace
+            messages,
+            llm=ctx.llm,
+            partitions=state["scope"].partitions,
+            configs=ctx.partition_configs,
+            trace=trace,
         )
         casual = state.get("casual")
         usable_queries = [query for query in queries.query_list if query.query.strip()]
@@ -252,6 +262,7 @@ class ClassicSteps:
                     partitions,
                     top_k=retrieval_top_k,
                     contextualizer_prompt=contextualizer_prompt,
+                    partition_configs=ctx.partition_configs,
                     **overrides,
                 )
             except Exception as error:  # noqa: BLE001 - legacy resolution below keeps telemetry optional
@@ -362,6 +373,7 @@ class ClassicSteps:
             overrides=overrides,
             trace=trace,
             resolved_plan=resolved_plan,
+            partition_configs=ctx.partition_configs,
         )
         if trace is not None and ctx.route.has_documents and ctx.options.compare_original_query:
             await self._retriever.compare_original_query(
@@ -373,6 +385,7 @@ class ClassicSteps:
                 overrides=overrides,
                 configuration_fingerprint=state.get("configuration_fingerprint", "unavailable"),
                 resolved_plan=resolved_plan,
+                partition_configs=ctx.partition_configs,
             )
         return {"queries": queries, "chunks": chunks, "web_results": web_results}
 
@@ -392,7 +405,8 @@ class ClassicSteps:
         docs = [chunk.to_langchain() for chunk in state["chunks"]]
         prompt_type = "spoken_style_answer" if ctx.options.spoken_style_answer else "sys_prompt"
         template = await self._prompt_service.resolve_prompt(
-            prompt_type, names=[self._prompt_settings.generation_prompt_name(prompt_type, partitions)]
+            prompt_type,
+            names=[self._prompt_settings.generation_prompt_name(prompt_type, partitions, ctx.partition_configs)],
         )
         current_date = self._clock().strftime(_DATE_FORMAT)
         custom_prompt = state.get("custom_prompt")
@@ -457,7 +471,10 @@ class ClassicSteps:
             )
         headroom = None if room is None else room - web_tokens
         candidates = docs
-        docs = [docs[i] for i in self._prompt_settings.fit_sources(docs, state["scope"].partitions, headroom)]
+        docs = [
+            docs[i]
+            for i in self._prompt_settings.fit_sources(docs, state["scope"].partitions, headroom, ctx.partition_configs)
+        ]
 
         def assemble(docs: list, web_candidates: list) -> tuple[list[dict], list]:
             """The answer messages with *docs*, then the *web_candidates* that fit after them."""
@@ -550,6 +567,7 @@ class ClassicWorkflow:
             partitions=request.partitions,
             llm=request.llm,
             payload=payload,
+            partition_configs=request.partition_configs,
             trace=trace,
             max_prompt_tokens=request.max_prompt_tokens,
         )

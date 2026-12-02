@@ -21,8 +21,8 @@ flowchart LR
     answer -->|answer + extra| router
 ```
 
-- **Chat router.** Resolves the model name to the partitions the user can access, and checks that the request fits in the answering model's context window. It does not search anything.
-- **ChatService.** Resolves the answering LLM (the partition's `chat_llm`, else the default) and picks a workflow. Every chat request runs a workflow, a request with nothing to search included.
+- **Chat router.** Resolves the model name to the partitions the user can access, has `ChatService` resolve the request, and checks that the request fits in the context window of the model that will answer it. It does not search anything.
+- **ChatService.** Resolves a request once, when it arrives: the answering LLM (the partition's `chat_llm`, else the default) and a copy of the partition settings. Everything after that reads this copy: the history depth, the prompts, the number of sources and retrieval. A preset changed while the request runs applies to the next request. It then picks a workflow. Every chat request runs a workflow, a request with nothing to search included.
 - **Workflow.** Gets the request and returns a *prepared answer*: the messages to send to the model, the sources shown to it and the trace. It never produces the answer itself. `classic` is the only workflow today.
 - **AnswerService.** The same for streamed and non-streamed answers. It calls the model, strips the `[Sources: N]` tag, keeps the cited sources, retries an empty answer and builds `extra`.
 

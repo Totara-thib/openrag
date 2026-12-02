@@ -10,7 +10,7 @@ used when contextualization is bypassed or never runs.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -27,11 +27,13 @@ from core.models.retrieval_trace import (
 from core.prompts.query_contextualizer import build_contextualizer_messages, parse_search_queries
 from core.retrieval.trace import RetrievalTraceBuilder
 from core.utils.logging import get_logger
+from services.orchestrators.partition_service import PartitionService
 from services.orchestrators.prompt_service import ResolvedPrompt
 
 if TYPE_CHECKING:
     from core.config.root import Settings
     from core.llm.llm import LLM
+    from core.models.preset import PartitionConfig
     from services.orchestrators.prompt_service import PromptService
 
 logger = get_logger()
@@ -59,8 +61,6 @@ class QueryContextualizer:
         detect_language: Callable[[str], str | None],
         clock: Callable[[], datetime],
     ) -> None:
-        # Live reference: the per-partition prompt names are read at request time.
-        self._config = config
         self._prompt_service = prompt_service
         self._llm = llm
         self._detect_language = detect_language
@@ -73,16 +73,17 @@ class QueryContextualizer:
         """Whether the LLM rewrites the conversation (``ChatBotRag``) rather than passing it through."""
         return self._rag_mode == RAGMODE.CHATBOTRAG.value
 
-    def _prompt_name(self, partitions: list[str] | None) -> str | None:
-        """The contextualizer prompt the partition's retrieval preset names.
+    @staticmethod
+    def _prompt_name(partitions: list[str] | None, configs: Mapping[str, PartitionConfig] | None) -> str | None:
+        """The contextualizer prompt the partition's retrieval preset names, in the request's *configs*.
 
         Honoured only for a single owning partition, as the generation prompts
         are; multi-partition and the ``"all"`` sentinel resolve the global
-        default.
+        default, and so does a call without *configs*.
         """
-        if not partitions or "all" in partitions or len(partitions) != 1:
+        if not partitions or "all" in partitions or len(partitions) != 1 or not configs:
             return None
-        cfg = self._config.partitions.get(partitions[0])
+        cfg = PartitionService.lookup_cached_config(configs, partitions[0])
         if cfg is None:
             return None
         return getattr(getattr(cfg, "retrieval", None), "query_contextualizer_prompt_name", None)
@@ -93,9 +94,15 @@ class QueryContextualizer:
         *,
         llm: LLM | None = None,
         partitions: list[str] | None = None,
+        configs: Mapping[str, PartitionConfig] | None = None,
         trace: RetrievalTraceBuilder | None = None,
     ) -> SearchQueries:
-        """The search queries for *messages*; the latest user message when the LLM fails twice."""
+        """The search queries for *messages*; the latest user message when the LLM fails twice.
+
+        *configs* is the request's snapshot of the partition settings
+        (``ChatRequest.partition_configs``), which names the partition's
+        contextualizer prompt.
+        """
         llm = llm or self._llm
         last_user = latest_user_query(messages) or (messages[-1].get("content") or "")
         if RAGMODE(self._rag_mode) is RAGMODE.SIMPLERAG:
@@ -103,7 +110,7 @@ class QueryContextualizer:
             record_contextualization(trace, queries, original_query=last_user)
             return queries
 
-        prompt_name = self._prompt_name(partitions)
+        prompt_name = self._prompt_name(partitions, configs)
         resolve_with_identity = getattr(self._prompt_service, "resolve_prompt_with_identity", None)
         if resolve_with_identity is not None:
             contextualizer = await resolve_with_identity("query_contextualizer", names=[prompt_name])

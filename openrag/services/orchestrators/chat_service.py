@@ -39,7 +39,7 @@ from __future__ import annotations
 import time
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from core.chat.budget import fit_prompt
 from core.chat.routing import Route
@@ -58,6 +58,7 @@ from services.orchestrators.answer_service import PreparedAnswer
 if TYPE_CHECKING:
     from core.config.root import Settings
     from core.llm.llm import LLM
+    from core.models.preset import PartitionConfig
     from services.capabilities.contextualize import QueryContextualizer
     from services.capabilities.retrieve import SourceRetriever
     from services.chat.classic import ClassicWorkflow
@@ -67,6 +68,22 @@ if TYPE_CHECKING:
     from services.orchestrators.retrieval_service import RetrievalService
 
 logger = get_logger()
+
+
+class ResolvedChatRequest(NamedTuple):
+    """The model and the partition settings one request runs with, settled when it arrives.
+
+    *endpoint_name* names the LLM endpoint that answers (``None`` for the
+    static default LLM); the router checks the token budget against it, so the
+    budget checked and the model called are the same one. *configs* is the
+    partition cache as it stood then: every later read of a partition setting
+    for this request (history depth, prompts, ``top_n``, retrieval) reads it,
+    so a preset change landing mid-request applies to the next one whole.
+    """
+
+    llm: LLM
+    endpoint_name: str | None
+    configs: dict[str, PartitionConfig]
 
 
 class ChatService:
@@ -112,15 +129,25 @@ class ChatService:
     async def refresh_partition_configs(self) -> None:
         await self._retrieval.refresh_partition_configs()
 
-    def _resolve_llm(self, partition: list[str] | None) -> LLM:
-        """Effective LLM for this request — query generation and answering.
+    def _partition_configs_for_request(self, partitions: list[str] | None) -> dict[str, PartitionConfig]:
+        """The partition settings this request reads, captured before an await can refresh the shared cache.
 
-        Resolution order:
+        The whole cache, not only *partitions*: ``"all"`` and a workspace
+        resolve to partitions the request doesn't name.
+        """
+        if not partitions:
+            return {}
+        return self._config.partitions.copy()
+
+    def resolve_chat_request(self, partition: list[str] | None) -> ResolvedChatRequest:
+        """The LLM, its endpoint name and the partition settings for this request.
+
+        LLM resolution order:
 
         1. A partition's configured ``chat_llm`` model endpoint (set
            via the admin API) wins when the request scopes to one or more
            named partitions that agree on a single endpoint. Resolved once per
-           request (``chat`` / ``chat_stream`` / ``complete``) and used for
+           request (by the router, before the token preflight) and used for
            both the query-contextualization call and the final answer.
            Map-reduce is the exception: its relevancy/summarisation passes
            stay pinned to the static ``self._llm`` (see ``Summarizer``),
@@ -149,7 +176,8 @@ class ChatService:
         The resolved endpoint name is always logged (at debug), including for
         the default, so "which model answered?" is answerable from the logs.
         """
-        chat_llm = self._agreed_partition_chat_llm(partition)
+        configs = self._partition_configs_for_request(partition)
+        chat_llm = self._agreed_partition_chat_llm(partition, configs)
         if chat_llm is not None:
             try:
                 llm = self._llm_factory(chat_llm)  # factory is not None when chat_llm is set
@@ -164,10 +192,13 @@ class ChatService:
                 logger.bind(chat_llm=chat_llm, partitions=partition).debug(
                     "Answering with the partition's chat_llm endpoint"
                 )
-                return llm
-        return self._default_llm(partition)
+                return ResolvedChatRequest(llm, chat_llm, configs)
+        llm, endpoint_name = self._default_llm(partition)
+        return ResolvedChatRequest(llm, endpoint_name, configs)
 
-    def _agreed_partition_chat_llm(self, partition: list[str] | None) -> str | None:
+    def _agreed_partition_chat_llm(
+        self, partition: list[str] | None, configs: dict[str, PartitionConfig]
+    ) -> str | None:
         """The single ``chat_llm`` endpoint the request's partitions agree on, else None.
 
         Returns None — meaning "use the catalog default" — when no endpoint
@@ -176,15 +207,14 @@ class ChatService:
         name more than one endpoint (a conflict with no single owning partition).
 
         The partition-consensus decision itself is delegated to the shared
-        ``resolve_partition_chat_llm`` — the same rule the chat-completions
-        token preflight uses — so the LLM that answers and the budget it was
-        checked against can't fall out of sync.
+        ``resolve_partition_chat_llm``, which also describes the contextualizer
+        in the retrieval trace (``RetrievalIdentity``).
         """
         if self._llm_factory is None:
             return None
-        return resolve_partition_chat_llm(partition, self._config.partitions)
+        return resolve_partition_chat_llm(partition, configs)
 
-    def _default_llm(self, partition: list[str] | None) -> LLM:
+    def _default_llm(self, partition: list[str] | None) -> tuple[LLM, str | None]:
         """The catalog default LLM endpoint (``is_default=True``), resolved fresh.
 
         Bypassing this and returning the static ``self._llm`` was the bug
@@ -197,6 +227,8 @@ class ChatService:
 
         Falls back to the static ``self._llm`` only when no factory is wired
         (unit tests) or the catalog has no default endpoint yet (KeyError).
+        Returns the endpoint name with it: ``"default"``, or ``None`` for the
+        static LLM, whose budget is the global ``llm_context``.
         """
         if self._llm_factory is not None:
             try:
@@ -207,9 +239,9 @@ class ChatService:
                 logger.bind(chat_llm=self._default_llm_name(), partitions=partition).debug(
                     "Answering with the default chat_llm endpoint"
                 )
-                return llm
+                return llm, "default"
         logger.bind(partitions=partition).debug("Answering with the static default LLM (no catalog default endpoint)")
-        return self._llm
+        return self._llm, None
 
     def _default_llm_name(self) -> str:
         """Real endpoint name behind the catalog ``"default"`` alias, for logging.
@@ -240,17 +272,19 @@ class ChatService:
         payload: dict,
         llm: LLM | None = None,
         max_prompt_tokens: int | None = None,
+        *,
+        configs: dict[str, PartitionConfig],
     ):
         prompt = payload["prompt"]
         options = ChatOptions.from_metadata(payload.get("metadata"))
         # partition= is ours: the retrieval preset's query_contextualizer is
         # resolved per partition. The skip below is from #807.
         queries = await self._contextualizer.contextualize(
-            [{"role": "user", "content": prompt}], llm=llm, partitions=partition
+            [{"role": "user", "content": prompt}], llm=llm, partitions=partition, configs=configs
         )
         prompt_type = "spoken_style_answer" if options.spoken_style_answer else "sys_prompt"
         tmpl = await self._prompt_service.resolve_prompt(
-            prompt_type, names=[self._prompt_settings.generation_prompt_name(prompt_type, partition)]
+            prompt_type, names=[self._prompt_settings.generation_prompt_name(prompt_type, partition, configs)]
         )
         current_date = datetime.now().strftime("%A, %B %d, %Y, %H:%M:%S")
 
@@ -282,12 +316,13 @@ class ChatService:
                 top_k=None,
                 retrieval_top_k=None,
                 overrides={},
+                partition_configs=configs,
             )
             docs = [c.to_langchain() for c in chunks]
             # Full retrieval set before the token-budget selection below, kept
             # separately for `all_retrieved_sources` (#847).
             retrieved_docs = docs
-            docs = [docs[i] for i in self._prompt_settings.fit_sources(docs, partition, room)]
+            docs = [docs[i] for i in self._prompt_settings.fit_sources(docs, partition, room, configs)]
 
             def assemble(docs: list, _web: list) -> tuple[str, list]:
                 context = documents_context(
@@ -321,6 +356,7 @@ class ChatService:
         disable_reranker: bool = False,
         disable_expansion: bool = False,
         request_id: str | None = None,
+        resolved_request: ResolvedChatRequest | None = None,
     ) -> dict[str, object]:
         """Run contextualization and retrieval diagnostics without answer generation."""
         if query_mode not in {"contextualized", "original", "compare"}:
@@ -341,13 +377,15 @@ class ChatService:
             metadata["retrieval_disable_expansion"] = True
 
         started = time.perf_counter()
+        resolved = resolved_request if resolved_request is not None else self.resolve_chat_request(partitions)
         request = ChatRequest(
             partitions=partitions,
             payload={"messages": messages, "metadata": metadata},
             options=ChatOptions.from_metadata(metadata),
-            llm=self._resolve_llm(partitions),
+            llm=resolved.llm,
             prepare_sources=lambda _docs, _web: [],
             started=started,
+            partition_configs=resolved.configs,
             request_id=request_id,
         )
         trace = self._classic.new_trace(request)
@@ -361,7 +399,7 @@ class ChatService:
         partitions: list[str] | None,
         payload: dict,
         prepare_sources: PrepareSources,
-        llm: LLM,
+        resolved: ResolvedChatRequest,
         request_id: str | None,
         max_prompt_tokens: int | None,
         request_started: float,
@@ -375,9 +413,10 @@ class ChatService:
             partitions=partitions,
             payload=payload,
             options=options,
-            llm=llm,
+            llm=resolved.llm,
             prepare_sources=prepare_sources,
             started=request_started,
+            partition_configs=resolved.configs,
             request_id=request_id,
             max_prompt_tokens=max_prompt_tokens,
         )
@@ -392,6 +431,7 @@ class ChatService:
         model_name: str,
         request_id: str | None = None,
         max_prompt_tokens: int | None = None,
+        resolved_request: ResolvedChatRequest | None = None,
     ) -> dict:
         """Non-streaming chat completion → finalized OpenAI dict.
 
@@ -399,20 +439,22 @@ class ChatService:
         prompt (window minus output); the retrieved sources are capped to fit
         it. ``None`` means the window is unknown: only ``top_n`` caps them.
         Raises ``ContextWindowExceededError`` (413) when the instructions and
-        the conversation alone don't fit in it.
+        the conversation alone don't fit in it. *resolved_request* is what the
+        router resolved for the token preflight (``resolve_chat_request``);
+        resolved here when it is not given.
         """
         request_started = time.perf_counter()
-        llm = self._resolve_llm(partitions)
+        resolved = resolved_request if resolved_request is not None else self.resolve_chat_request(partitions)
         prepared = await self._prepare_answer(
             partitions=partitions,
             payload=payload,
             prepare_sources=prepare_sources,
-            llm=llm,
+            resolved=resolved,
             request_id=request_id,
             max_prompt_tokens=max_prompt_tokens,
             request_started=request_started,
         )
-        return await self._answer.chat(prepared, llm=llm, model_name=model_name)
+        return await self._answer.chat(prepared, llm=resolved.llm, model_name=model_name)
 
     async def chat_stream(
         self,
@@ -423,24 +465,25 @@ class ChatService:
         model_name: str,
         request_id: str | None = None,
         max_prompt_tokens: int | None = None,
+        resolved_request: ResolvedChatRequest | None = None,
     ) -> AsyncIterator[str]:
-        """Streaming chat completion → SSE strings with filtered sources (*max_prompt_tokens*: see ``chat``).
+        """Streaming chat completion → SSE strings with filtered sources (*max_prompt_tokens*, *resolved_request*: see ``chat``).
 
         The sources are prepared once the caller starts iterating, so a failure
         there reaches it inside the stream.
         """
         request_started = time.perf_counter()
-        llm = self._resolve_llm(partitions)
+        resolved = resolved_request if resolved_request is not None else self.resolve_chat_request(partitions)
         prepared = await self._prepare_answer(
             partitions=partitions,
             payload=payload,
             prepare_sources=prepare_sources,
-            llm=llm,
+            resolved=resolved,
             request_id=request_id,
             max_prompt_tokens=max_prompt_tokens,
             request_started=request_started,
         )
-        async for sse_line in self._answer.chat_stream(prepared, llm=llm, model_name=model_name):
+        async for sse_line in self._answer.chat_stream(prepared, llm=resolved.llm, model_name=model_name):
             yield sse_line
 
     async def complete(
@@ -450,14 +493,18 @@ class ChatService:
         payload: dict,
         prepare_sources: PrepareSources,
         max_prompt_tokens: int | None = None,
+        resolved_request: ResolvedChatRequest | None = None,
     ) -> dict:
-        """Non-streaming text completion → finalized OpenAI dict (*max_prompt_tokens*: see ``chat``)."""
+        """Non-streaming text completion → finalized OpenAI dict (*max_prompt_tokens*, *resolved_request*: see ``chat``)."""
         include_all_retrieved = ChatOptions.from_metadata(payload.get("metadata")).include_all_retrieved_sources
-        llm = self._resolve_llm(partitions)
+        resolved = resolved_request if resolved_request is not None else self.resolve_chat_request(partitions)
+        llm = resolved.llm
         if partitions is None:
             docs, retrieved_docs = [], []
         else:
-            payload, docs, retrieved_docs = await self._prepare_completions(partitions, payload, llm, max_prompt_tokens)
+            payload, docs, retrieved_docs = await self._prepare_completions(
+                partitions, payload, llm, max_prompt_tokens=max_prompt_tokens, configs=resolved.configs
+            )
         prepared = PreparedAnswer(
             payload=payload,
             sources=prepare_sources(docs, []),
@@ -468,4 +515,4 @@ class ChatService:
         return await self._answer.complete(prepared, llm=llm)
 
 
-__all__ = ["ChatService"]
+__all__ = ["ChatService", "ResolvedChatRequest"]
