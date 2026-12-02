@@ -1,5 +1,7 @@
 """PostgreSQL coverage for retry, recovery, and attempt fencing."""
 
+import asyncio
+
 import pytest
 import pytest_asyncio
 from core.models.catalog import IndexationJob
@@ -208,6 +210,65 @@ async def test_sweeper_poison_and_cancel_release_file_resources(postgres_store, 
     assert (await repository.get_job(cancel_claim.id)).status.value == "CANCELLED"
     assert await postgres_store.file_fence_repo.get(partition=cancelled.partition, file_id=cancelled.file_id) is None
     assert await _reservations(postgres_store, cancelled.user_id) == 0
+
+
+@pytest.mark.parametrize("cancel_requested", [False, True])
+async def test_terminal_handoff_holds_fence_until_waiting_replacement_has_slot(
+    postgres_store, submission, monkeypatch, cancel_requested
+):
+    await postgres_store.pool.execute("UPDATE users SET file_quota = 1 WHERE id = $1", submission.user_id)
+    original = submission.model_copy(update={"max_attempts": 1})
+    repo = postgres_store.job_repo
+    await repo.enqueue(original, default_quota=-1)
+    [running] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    replacement = submission.model_copy(update={"id": "recovery-replacement", "object_key": "uploads/replacement"})
+    await repo.enqueue(replacement, default_quota=-1, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = now() - interval '1 second', cancel_requested = $2 WHERE id = $1",
+        running.id, cancel_requested,
+    )
+    entered, proceed = asyncio.Event(), asyncio.Event()
+    release = repo._user_repo.release_file_slot
+
+    async def pause_handoff(reservation_id, **kwargs):
+        if reservation_id == original.id and kwargs.get("_connection") is not None:
+            entered.set()
+            await proceed.wait()
+        return await release(reservation_id, **kwargs)
+
+    monkeypatch.setattr(repo._user_repo, "release_file_slot", pause_handoff)
+    sweeping = asyncio.create_task(repo.sweep_queue_jobs())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert await asyncio.wait_for(repo.claim_jobs(lanes=["cpu"], limit=1, owner="other", lease_seconds=90), timeout=5) == []
+    finally:
+        proceed.set()
+        await sweeping
+    assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == replacement.id
+    [claimed] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="other", lease_seconds=90)
+    assert claimed.id == replacement.id
+
+
+async def test_concurrent_sweepers_handoff_running_upload_slot_once(postgres_store, submission):
+    await postgres_store.pool.execute("UPDATE users SET file_quota = 1 WHERE id = $1", submission.user_id)
+    original = submission.model_copy(update={"max_attempts": 1})
+    repo = postgres_store.job_repo
+    await repo.enqueue(original, default_quota=-1)
+    [running] = await repo.claim_jobs(lanes=["cpu"], limit=1, owner="worker", lease_seconds=90)
+    replacement = submission.model_copy(update={"id": "concurrent-recovery-replacement", "object_key": "uploads/replacement"})
+    await repo.enqueue(replacement, default_quota=-1, replace=True)
+    await postgres_store.pool.execute(
+        "UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1", running.id
+    )
+
+    results = await asyncio.gather(repo.sweep_queue_jobs(), repo.sweep_queue_jobs())
+
+    assert sum(result.lock_acquired for result in results) == 1
+    assert sum(result.poisoned for result in results) == 1
+    assert (await repo.get_job(original.id)).status.value == "FAILED"
+    assert await postgres_store.pool.fetchval("SELECT id FROM file_quota_reservations") == replacement.id
+    assert await _reservations(postgres_store, submission.user_id) == 1
+    assert await postgres_store.pool.fetchval("SELECT file_count FROM users WHERE id = $1", submission.user_id) == 1
 
 
 async def test_sweeper_reconciles_terminal_reservation_before_retention(postgres_store, submission):

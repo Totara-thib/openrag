@@ -360,6 +360,36 @@ class PgUserRepository(UserRepository):
         )
         return FileSlotGrant.UNLIMITED if unlimited else FileSlotGrant.DENIED
 
+    async def lock_replacement_quota_users(
+        self,
+        conn: asyncpg.Connection,
+        partition: str,
+        file_id: str,
+        replacement_user_id: int,
+    ) -> None:
+        """Lock every account charged for this file before the replacement row is inserted.
+
+        The ordered locks serialize concurrent replacements before their job
+        inserts take foreign-key key-share locks on the users table.
+        """
+        await conn.fetch(
+            """
+            SELECT id FROM users
+             WHERE id = $3 OR id IN (
+                 SELECT DISTINCT reservation.user_id
+                   FROM file_quota_reservations reservation
+                   JOIN jobs charged_job ON charged_job.id = reservation.id
+                  WHERE charged_job.partition = $1 AND charged_job.file_id = $2
+                    AND charged_job.lane IS NOT NULL
+             )
+             ORDER BY id
+             FOR UPDATE
+            """,
+            partition,
+            file_id,
+            replacement_user_id,
+        )
+
     async def transfer_replacement_file_slot(
         self,
         conn: asyncpg.Connection,
@@ -369,6 +399,7 @@ class PgUserRepository(UserRepository):
         default_quota: int,
         *,
         file_exists: bool,
+        shared_existing_slot: bool = False,
     ) -> FileSlotGrant:
         """Keep a pending-file charge across supersession in the caller's transaction."""
         user_ids = [
@@ -379,7 +410,7 @@ class PgUserRepository(UserRepository):
             )
         ]
         if not user_ids:
-            if file_exists:
+            if file_exists or shared_existing_slot:
                 return FileSlotGrant.UNLIMITED
             return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
 
@@ -406,7 +437,7 @@ class PgUserRepository(UserRepository):
         released = await self._release_locked(conn, user_ids, "id = ANY($1::text[])", superseded_ids)
         if inherited:
             return FileSlotGrant.RESERVED
-        if released or not file_exists:
+        if not shared_existing_slot and (released or not file_exists):
             return await self._reserve_file_slot_on(conn, replacement_user_id, replacement_id, default_quota)
         return FileSlotGrant.UNLIMITED
 
@@ -417,6 +448,40 @@ class PgUserRepository(UserRepository):
             return await self._release_file_slot_in_transaction(conn, reservation_id)
 
     async def _release_file_slot_in_transaction(self, conn: asyncpg.Connection, reservation_id: str) -> bool:
+        source = await conn.fetchrow(
+            "SELECT partition, file_id FROM jobs WHERE id = $1 AND lane IS NOT NULL AND status = ANY($2::text[])",
+            reservation_id,
+            sorted(state.value for state in TERMINAL_TASK_STATES),
+        )
+        if source and source["file_id"]:
+            # Serialize the handoff with admission, catalog writes and partition deletion.
+            await conn.execute("SELECT 1 FROM partitions WHERE partition = $1 FOR UPDATE", source["partition"])
+            await conn.fetchrow(
+                "SELECT holder_id FROM file_fences WHERE partition_name = $1 AND file_id = $2 FOR UPDATE",
+                source["partition"], source["file_id"],
+            )
+            successor = await conn.fetchval(
+                """
+                SELECT j.id FROM jobs j
+                JOIN file_quota_reservations r ON r.id = $1 AND r.user_id = j.user_id
+                WHERE j.partition = $2 AND j.file_id = $3 AND j.lane IS NOT NULL
+                  AND j.status IN ('QUEUED', 'SERIALIZING') AND j.payload->>'replace' = 'true'
+                  AND NOT EXISTS (SELECT 1 FROM file_quota_reservations own WHERE own.id = j.id)
+                  AND NOT EXISTS (SELECT 1 FROM files f WHERE f.partition_name = j.partition AND f.file_id = j.file_id)
+                ORDER BY j.created_at DESC, j.id DESC LIMIT 1 FOR UPDATE OF j
+                """,
+                reservation_id, source["partition"], source["file_id"],
+            )
+            if successor is not None:
+                user_id = await conn.fetchval("SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id)
+                if user_id is not None:
+                    await conn.execute("SELECT id FROM users WHERE id = $1 FOR UPDATE", user_id)
+                    moved = await conn.fetchval(
+                        "UPDATE file_quota_reservations SET id = $2, created_at = clock_timestamp() WHERE id = $1 RETURNING 1",
+                        reservation_id, successor,
+                    )
+                    if moved:
+                        return False
         user_id = await conn.fetchval("SELECT user_id FROM file_quota_reservations WHERE id = $1", reservation_id)
         if user_id is None:
             return False
@@ -444,10 +509,11 @@ class PgUserRepository(UserRepository):
                 SELECT 1 FROM jobs queue_job
                  WHERE queue_job.id = file_quota_reservations.id
                    AND queue_job.lane IS NOT NULL
-                   AND queue_job.status <> ALL($4::text[])
             )
         """
-        args = (list(live_ids), list(settled_ids), created_before, _TERMINAL_JOB_STATUSES)
+        # Queue recovery owns terminal reservations as well: it may need to
+        # transfer a slot to a waiting replacement before releasing it.
+        args = (list(live_ids), list(settled_ids), created_before)
         async with self.pool.acquire() as conn, conn.transaction():
             rows = await conn.fetch(f"SELECT DISTINCT user_id FROM file_quota_reservations WHERE {eligible}", *args)
             return await self._release_locked(conn, [row["user_id"] for row in rows], eligible, *args)
