@@ -38,16 +38,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
       # Shared with the docs-build check in ci.yml, so pull requests build
       # exactly what is deployed here.
       - name: Build the documentation site
-        uses: ./.github/actions/build-docs
+        uses: $/.github/actions/build-docs
       - name: Ignore underscore CSS
         run: |
           touch dist/.nojekyll
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v3.0.1
         with:
           path: ${{ env.BUILD_PATH }}/dist
 
@@ -61,4 +61,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v4.0.5
